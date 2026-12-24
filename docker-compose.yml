@@ -1,0 +1,32 @@
+# GalVault - Docker Compose Template for TrueNAS SCALE / Community Edition (24.10 / 25.04+)
+#
+# Zero third-party Python dependencies: runs directly on official python:3.12-slim.
+# Replace "/mnt/tank/games" below with your actual NAS dataset / library mount path.
+
+services:
+  galvault:
+    image: python:3.12-slim
+    # If your NAS cannot reach Docker Hub, generate an offline FROM-scratch build context
+    # with scripts/build_offline_image.py, then uncomment the two lines below:
+    # build:
+    #   context: /mnt/tank/games/00_Manager/image_build
+    # image: galvault-python:3.12-slim
+    container_name: galvault
+    restart: unless-stopped
+    working_dir: /data/library/00_Manager/server
+    command: ["python3", "-u", "server.py"]
+    ports:
+      - "8899:8899"
+    environment:
+      - TZ=Asia/Shanghai
+      - GAL_ROOT=/data/library
+      - GAL_APP_DATA=/app_data
+      - GAL_COVERS_DIR=/data/library/00_Manager/covers
+      - GAL_PORT=8899
+      - AUTO_SCAN_ON_BOOT=0
+      # Optional proxy for VNDB / Bangumi metadata & cover scraping:
+      # - HTTP_PROXY=http://<YOUR_PROXY_HOST>:<PORT>
+      # - HTTPS_PROXY=http://<YOUR_PROXY_HOST>:<PORT>
+    volumes:
+      - /mnt/tank/games:/data/library
+      - /mnt/tank/games/00_Manager/app_data:/app_data

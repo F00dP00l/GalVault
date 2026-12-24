@@ -1,0 +1,47 @@
+# Databases & runtime data
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+app_data/
+covers/
+image_build/
+
+# Local private configs, seeds & credentials
+config.json
+agent/config.json
+library_seeds.json
+packs_config.json
+.env
+.env.*
+
+# Logs & temporary files
+*.log
+*.tmp
+_tmp_*/
+
+# Archives & large binary images
+*.tar
+*.tgz
+*.tar.gz
+*.7z
+*.rar
+*.zip
+*.iso
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

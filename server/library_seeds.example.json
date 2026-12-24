@@ -1,0 +1,35 @@
+{
+  "_comment": "Optional user-defined pack metadata, local sub-game seeds, and archive passwords. Copy this file to <APP_DATA_DIR>/library_seeds.json (gitignored) and customize for your own library.",
+  "packs": {
+    "Key_Classics_Pack": {
+      "short": "KeyClassics",
+      "developer": "Key",
+      "password": ""
+    },
+    "Science_Adventure_Pack": {
+      "short": "SciADV",
+      "developer": "5pb. / Nitroplus",
+      "password": ""
+    }
+  },
+  "local_titles": {
+    "CLANNAD_Full_Voice": {
+      "title_cn": "CLANNAD 全语音版",
+      "title_jp": "CLANNAD FULL VOICE",
+      "developer": "Key"
+    },
+    "Steins_Gate": {
+      "title_cn": "命运石之门",
+      "title_jp": "STEINS;GATE",
+      "developer": "5pb. / Nitroplus"
+    },
+    "Rewrite_Plus": {
+      "title_cn": "Rewrite+",
+      "title_jp": "Rewrite+",
+      "developer": "Key"
+    }
+  },
+  "passwords": {
+    "Example_Encrypted_Collection": "replace-with-your-archive-password"
+  }
+}

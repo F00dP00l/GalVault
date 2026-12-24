@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GalVault · 双端视觉小说海报墙</title>
+  <link rel="stylesheet" href="/style.css" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%236366f1'/%3E%3Cstop offset='100%25' stop-color='%2338bdf8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%230b0f19'/%3E%3Crect x='4' y='4' width='56' height='56' rx='13' fill='none' stroke='url(%23g)' stroke-width='3'/%3E%3Cpath d='M20 20h14a10 10 0 0 1 0 20h-6v8h-8V20zm8 8v4h5a2 2 0 1 0 0-4h-5z' fill='url(%23g)'/%3E%3Ccircle cx='44' cy='44' r='5' fill='%2310b981'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb orb-1"></div>
+    <div class="ambient-orb orb-2"></div>
+    <div class="ambient-orb orb-3"></div>
+  </div>
+
+  <!-- Top Sticky Header -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <!-- Left: Brand & Stats -->
+      <div class="brand-group">
+        <a href="#" class="brand" id="brandHome" title="回到全部作品">
+          <span class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none">
+              <defs>
+                <linearGradient id="gvGrad" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#818cf8" />
+                  <stop offset="1" stop-color="#38bdf8" />
+                </linearGradient>
+              </defs>
+              <rect x="2" y="2" width="28" height="28" rx="8" fill="rgba(99,102,241,0.16)" stroke="url(#gvGrad)" stroke-width="2" />
+              <path d="M10 10h8.5a4.5 4.5 0 0 1 0 9H14v4h-4V10zm4 3.5v2h4a1 1 0 1 0 0-2h-4z" fill="url(#gvGrad)" />
+              <circle cx="22.5" cy="21.5" r="2.75" fill="#10b981" />
+            </svg>
+          </span>
+          <span class="brand-text">
+            <strong>GalVault</strong>
+            <small>NAS · 本机双端库</small>
+          </span>
+        </a>
+
+        <div class="stats-pills" id="statsPills" aria-label="库统计信息">
+          <span class="stat-pill" title="总收录条目数">
+            <span class="stat-label">收录</span>
+            <strong id="statTotal">--</strong>
+          </span>
+          <span class="stat-pill stat-local" title="本机已安装游戏数与占用空间">
+            <span class="stat-dot dot-local"></span>
+            <span class="stat-label">本机</span>
+            <strong id="statLocal">--</strong>
+          </span>
+          <span class="stat-pill stat-nas" title="NAS 归档条目数与总占用空间">
+            <span class="stat-dot dot-nas"></span>
+            <span class="stat-label">NAS</span>
+            <strong id="statNas">--</strong>
+          </span>
+          <span class="stat-pill stat-tgz" title=".tgz 社团合集子项数">
+            <span class="stat-dot dot-tgz"></span>
+            <span class="stat-label">合集子项</span>
+            <strong id="statTgz">--</strong>
+          </span>
+          <span class="stat-pill stat-scraped" title="已完成元数据刮削进度">
+            <span class="stat-label">已刮削</span>
+            <strong id="statScraped">--</strong>
+          </span>
+        </div>
+      </div>
+
+      <!-- Center: Global Instant Search -->
+      <div class="search-wrap">
+        <span class="search-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7" />
+            <line x1="20" y1="20" x2="16.65" y2="16.65" />
+          </svg>
+        </span>
+        <input
+          type="search"
+          id="searchInput"
+          class="search-input"
+          placeholder="搜索中文名 / 日文名 / 罗马音 / 社团 / 标签 / .tgz 编号（如 CLANNAD、Steins;Gate）..."
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button type="button" id="searchClearBtn" class="search-clear hidden" title="清空搜索" aria-label="清空搜索">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+        <kbd class="search-kbd" id="searchKbd">Ctrl K</kbd>
+      </div>
+
+      <!-- Right: Action Controls -->
+      <div class="header-actions">
+        <!-- SFW Blur Toggle -->
+        <button type="button" id="sfwToggleBtn" class="icon-btn" title="封面防社死模糊（开启后按住 Alt 悬停可临时预览）" aria-pressed="false">
+          <svg class="icon-eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+          <svg class="icon-eye-off hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.77 21.77 0 0 1 5.06-5.94" />
+            <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 7 11 7a21.8 21.8 0 0 1-3.17 4.26" />
+            <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+            <line x1="1" y1="1" x2="23" y2="23" />
+          </svg>
+          <span class="btn-text-sm">防社死</span>
+        </button>
+
+        <!-- View Mode Switcher -->
+        <div class="view-switcher" role="group" aria-label="视图切换">
+          <button type="button" id="viewGridBtn" class="view-btn active" title="海报墙视图" aria-pressed="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="3" width="7" height="7" rx="1.5" />
+              <rect x="3" y="14" width="7" height="7" rx="1.5" />
+              <rect x="14" y="14" width="7" height="7" rx="1.5" />
+            </svg>
+          </button>
+          <button type="button" id="viewTableBtn" class="view-btn" title="紧凑列表视图（适合浏览大合集子项）" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="8" y1="6" x2="21" y2="6" />
+              <line x1="8" y1="12" x2="21" y2="12" />
+              <line x1="8" y1="18" x2="21" y2="18" />
+              <circle cx="4" cy="6" r="1" fill="currentColor" />
+              <circle cx="4" cy="12" r="1" fill="currentColor" />
+              <circle cx="4" cy="18" r="1" fill="currentColor" />
+            </svg>
+          </button>
+        </div>
+
+        <!-- Local Agent Status Pill + Popover -->
+        <div class="popover-anchor">
+          <button type="button" id="agentPillBtn" class="agent-pill offline" title="查看/配置 Windows 本机助手">
+            <span class="agent-dot" id="agentDot"></span>
+            <span id="agentPillText">本机助手未连接</span>
+          </button>
+
+          <div class="popover-panel hidden" id="agentPopover" role="dialog" aria-label="本机助手设置与状态">
+            <div class="popover-header">
+              <div class="popover-title">
+                <span class="agent-dot" id="agentPopoverDot"></span>
+                <strong id="agentPopoverState">本机助手未连接</strong>
+              </div>
+              <span class="popover-ver" id="agentPopoverVer"></span>
+            </div>
+
+            <div class="agent-info-grid" id="agentInfoGrid">
+              <div class="agent-info-row">
+                <span>本地目录</span>
+                <code id="agentLocalRoot">未连接</code>
+              </div>
+              <div class="agent-info-row">
+                <span>NAS SMB</span>
+                <code id="agentNasRoot">--</code>
+              </div>
+              <div class="agent-info-row">
+                <span>可用空间</span>
+                <strong id="agentFreeGb">--</strong>
+              </div>
+            </div>
+
+            <div class="popover-field">
+              <label for="agentUrlInput">本机助手地址 (Agent URL)</label>
+              <div class="inline-input-row">
+                <input type="url" id="agentUrlInput" placeholder="http://127.0.0.1:18765" />
+                <button type="button" id="agentSaveBtn" class="btn btn-sm btn-primary">连接</button>
+              </div>
+            </div>
+
+            <div class="popover-actions">
+              <button type="button" id="agentSyncBtn" class="btn btn-sm btn-emerald full-width" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="23 4 23 10 17 10" />
+                  <polyline points="1 20 1 14 7 14" />
+                  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+                </svg>
+                <span>同步本机游戏库清单到 NAS</span>
+              </button>
+            </div>
+
+            <div class="popover-tasks-section" id="agentPopoverTasksWrap">
+              <div class="popover-subtitle">
+                <span>近期拉取 / 解压任务</span>
+                <button type="button" id="agentRefreshTasksBtn" class="link-btn">刷新</button>
+              </div>
+              <div id="agentPopoverTasks" class="mini-task-list">
+                <div class="mini-empty">暂无进行中的本机任务</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Scan NAS Button -->
+        <button type="button" id="scanNasBtn" class="btn btn-glass" title="重新扫描 NAS 归档目录与 .tgz 索引">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+            <path d="M16 16h5v5" />
+          </svg>
+          <span>扫描 NAS</span>
+        </button>
+
+        <!-- Batch Scrape Button -->
+        <button type="button" id="batchScrapeToggleBtn" class="btn btn-primary" title="批量从 VNDB / Bangumi 刮削封面与简介">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+          </svg>
+          <span>批量刮削</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Collapsible Batch Scrape Control & Live Progress Bar -->
+    <div class="batch-bar hidden" id="batchScrapeBar">
+      <div class="batch-bar-inner">
+        <div class="batch-controls" id="batchScrapeConfig">
+          <span class="batch-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+            </svg>
+            批量元数据刮削
+          </span>
+          <label class="check-label">
+            <input type="checkbox" id="batchOnlyUnscraped" checked />
+            <span>仅刮削未匹配项</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="batchIncludeTgz" checked />
+            <span>包含 .tgz 合集子项</span>
+          </label>
+          <button type="button" id="batchStartBtn" class="btn btn-sm btn-primary">开始批量刮削</button>
+          <button type="button" id="batchCloseBtn" class="icon-btn-sm" title="收起面板" aria-label="收起面板">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="batch-progress hidden" id="batchScrapeProgress">
+          <div class="batch-progress-meta">
+            <span class="spinner-xs"></span>
+            <span class="batch-status-text" id="batchStatusText">正在准备刮削队列...</span>
+            <span class="batch-counters" id="batchCounters">成功 0 · 失败 0</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="batchProgressFill" style="width: 0%"></div>
+          </div>
+          <button type="button" id="batchStopBtn" class="btn btn-sm btn-danger">停止刮削</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="main-container">
+    <!-- Filter & Sort Bar -->
+    <section class="filter-bar" aria-label="筛选与排序">
+      <div class="filter-row">
+        <!-- Location Filter -->
+        <div class="filter-group" id="locationFilterGroup" role="group" aria-label="存储位置筛选">
+          <button type="button" class="pill active" data-location="all">全部位置</button>
+          <button type="button" class="pill pill-local" data-location="local">
+            <span class="pill-dot dot-local"></span>本机已装
+          </button>
+          <button type="button" class="pill pill-nas" data-location="nas">
+            <span class="pill-dot dot-nas"></span>NAS 归档
+          </button>
+          <button type="button" class="pill pill-both" data-location="both">
+            <span class="pill-dot dot-both"></span>双端皆有
+          </button>
+        </div>
+
+        <span class="filter-divider" aria-hidden="true"></span>
+
+        <!-- Item Type Filter -->
+        <div class="filter-group" id="typeFilterGroup" role="group" aria-label="作品类型筛选">
+          <button type="button" class="pill active" data-type="all">全部类型</button>
+          <button type="button" class="pill" data-type="single">单作游戏</button>
+          <button type="button" class="pill" data-type="series">系列归档</button>
+          <button type="button" class="pill" data-type="collection">多作大合集</button>
+          <button type="button" class="pill pill-tgz" data-type="tgz_subitem">
+            <span class="pill-dot dot-tgz"></span>社团 .tgz 子项
+          </button>
+          <button type="button" class="pill" data-type="tool">工具/媒体</button>
+        </div>
+      </div>
+
+      <div class="filter-row filter-row-secondary">
+        <!-- Status Filter -->
+        <div class="filter-group" id="statusFilterGroup" role="group" aria-label="游玩与刮削状态筛选">
+          <button type="button" class="pill pill-subtle active" data-status="all">全部状态</button>
+          <button type="button" class="pill pill-subtle" data-status="favorite">♥ 收藏</button>
+          <button type="button" class="pill pill-subtle" data-status="wish">想玩</button>
+          <button type="button" class="pill pill-subtle" data-status="playing">游玩中</button>
+          <button type="button" class="pill pill-subtle" data-status="finished">已通关</button>
+          <button type="button" class="pill pill-subtle" data-status="unscraped">未刮削</button>
+        </div>
+
+        <!-- Right Selects & Count -->
+        <div class="filter-controls-right">
+          <label class="select-wrap" title="按所属大合集包快速筛选">
+            <span class="select-prefix">合集包</span>
+            <select id="packSelect" aria-label="合集包快捷筛选">
+              <option value="">全部合集 / 来源</option>
+            </select>
+          </label>
+
+          <label class="select-wrap" title="排序方式">
+            <span class="select-prefix">排序</span>
+            <select id="sortSelect" aria-label="排序方式">
+              <option value="title">名称排序</option>
+              <option value="rating">评分最高</option>
+              <option value="released">发售最新</option>
+              <option value="size_desc">体积最大</option>
+            </select>
+          </label>
+
+          <div class="result-meta">
+            <span id="resultCount">加载中...</span>
+            <button type="button" id="resetFiltersBtn" class="link-btn hidden">重置筛选</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Poster Grid Container -->
+    <section id="posterGrid" class="poster-grid" aria-label="作品海报墙"></section>
+
+    <!-- Compact Table Container -->
+    <section id="tableWrap" class="table-wrap hidden" aria-label="作品紧凑列表">
+      <table class="compact-table">
+        <thead>
+          <tr>
+            <th class="col-thumb">封面</th>
+            <th class="col-title">作品标题 / 路径标识</th>
+            <th class="col-type">类型 / 所属合集</th>
+            <th class="col-loc">存储位置</th>
+            <th class="col-size">体积</th>
+            <th class="col-rating">评分</th>
+            <th class="col-status">状态</th>
+            <th class="col-actions">快捷操作</th>
+          </tr>
+        </thead>
+        <tbody id="tableBody"></tbody>
+      </table>
+    </section>
+
+    <!-- Empty State -->
+    <section id="emptyState" class="empty-state hidden">
+      <div class="empty-icon" aria-hidden="true">
+        <svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="10" y="12" width="44" height="40" rx="6" />
+          <path d="M10 24h44" />
+          <circle cx="26" cy="38" r="5" />
+          <line x1="30" y1="42" x2="36" y2="48" />
+        </svg>
+      </div>
+      <h3 id="emptyTitle">没有找到匹配的作品</h3>
+      <p id="emptyDesc">尝试调整关键词、切换存储位置，或点击右上角“扫描 NAS”同步最新归档。</p>
+      <button type="button" id="emptyResetBtn" class="btn btn-primary">清除全部筛选条件</button>
+    </section>
+  </main>
+
+  <!-- Rich Detail Modal -->
+  <div class="modal-backdrop hidden" id="detailModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="modalPrimaryTitle">
+    <div class="modal-dialog" id="detailModalDialog">
+      <button type="button" class="modal-close" id="modalCloseBtn" title="关闭 (ESC)" aria-label="关闭弹窗">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+
+      <div class="modal-body" id="modalBody">
+        <!-- Dynamically rendered by app.js -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Local Agent Active Tasks Dock -->
+  <aside class="tasks-dock hidden" id="tasksDock" aria-label="本机拉取与解压进度">
+    <div class="tasks-dock-header">
+      <div class="tasks-dock-title">
+        <span class="spinner-xs" id="tasksDockSpinner"></span>
+        <strong>本机拉取与解压任务</strong>
+      </div>
+      <button type="button" id="tasksDockCloseBtn" class="icon-btn-sm" title="隐藏已完成任务">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+    <div class="tasks-dock-list" id="tasksDockList"></div>
+  </aside>
+
+  <!-- Toast Stack -->
+  <div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

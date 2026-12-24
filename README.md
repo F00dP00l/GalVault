@@ -1,0 +1,250 @@
+<div align="center">
+
+# GalVault
+
+**双端视觉小说 / Galgame 海报墙与本地联动管理系统**  
+**Dual-End Visual Novel Poster Wall & Windows Local Launcher for NAS**
+
+![Zero Dependencies](https://img.shields.io/badge/Python%20Dependencies-0%20(100%25%20Stdlib)-10b981)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-38bdf8)
+![Docker & TrueNAS](https://img.shields.io/badge/TrueNAS%2024.10%2F25.04%2B-Ready-6366f1)
+![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b)
+
+[简体中文](#-简体中文) · [English](#-english)
+
+</div>
+
+---
+
+## 📖 简体中文
+
+**GalVault** 是一套专为 **NAS（如 TrueNAS SCALE / Community Edition 24.10 & 25.04+、群晖、Unraid 或任意 Docker 主机）+ Windows PC** 设计的双端视觉小说 / Galgame 收藏管理与启动系统。
+
+- **零第三方依赖**：服务端与 Windows 本机助手均采用 **100% 纯 Python 3.10+ 标准库** 编写，前端为纯原生 HTML5 / CSS3 / ES6，无任何 `pip`、`npm` 或外部 CDN 依赖，冷启动耗时 `< 0.5s`。
+- **对游戏库严格只读**：服务端仅在 `00_Manager/` 目录内读写 SQLite 数据库与封面缓存，对所有归档目录严格只读。
+
+### ✨ 核心特性
+
+- **双端统一视图（NAS 归档 + 本机已装）**：自动合并匹配 NAS 归档包与 Windows 本地已解压目录，清晰标注 `本机` / `NAS` / `双端` 状态、体积与可执行文件列表。
+- **`.tgz` 大合集深度只读索引**：直接流式读取 `.tgz` 压缩包前 `512~2048` 字节的 GNU/USTAR/PAX tar 文件头，无需解压即可索引合集内每部作品的发售日、原始文件名与解压密码。
+- **VNDB v2 + Bangumi v0 双源元数据刮削**：自动清洗版本号与后缀、优先匹配日文/中文标题、简介、社团、标签与评分，并将封面原子化缓存至本地；支持后台限速批量刮削与弹窗手动搜词纠错。
+- **封面防社死模糊模式 (SFW Mode)**：一键全局高斯模糊，按住 `Alt` 悬停可临时清晰预览，弹窗内支持单张临时切换。
+- **突破 Chromium PNA 限制的长轮询中继桥 (Long-Poll Relay Bridge)**：当通过局域网 HTTP (`http://<YOUR_NAS_IP>:8899`) 或手机/平板访问网页端时，Windows 本机助手主动与服务端建立出站长轮询通道，无需 HTTPS 证书即可实现远程一键启动、打开目录、同步清单与拉取解压。
+- **Windows 本机智能解压与引擎自愈**：
+  - 串行解压队列（Bandizip CLI / 7-Zip CLI / 系统内置 `tar.exe` 自动回退），自动校验 `max(2.5×归档大小, 10 GB)` 磁盘余量；
+  - 强制纯 ASCII 英文目录名并自动剥离多余嵌套文件夹，彻底避免中文路径导致的引擎闪退；
+  - **启动前自愈**：自动检测 Majiro 引擎崩溃日志并清理损坏的 `savedata/fc_*.fcd` 字体缓存（保留全部用户存档）；自动校验 Artemis 引擎 `.pfs.000` 连续分卷完整性；
+  - **日区转区集成**：支持 Locale Emulator (`LEProc.exe`) 与 NTLEA (`ntleac.exe`) 一键转区启动。
+
+### 🏗️ 系统架构
+
+```mermaid
+flowchart LR
+    Browser["浏览器 (PC / 手机 / 平板)<br/>http://&lt;YOUR_NAS_IP&gt;:8899"]
+    subgraph NAS["NAS / Docker 容器 (python:3.12-slim)"]
+        Server["server.py<br/>HTTP 服务 + Long-Poll Relay"]
+        DB["SQLite (galvault.db)<br/>+ covers/ 封面缓存"]
+        Scanner["scanner.py<br/>只读归档 & .tgz 头索引"]
+        Scraper["scraper.py<br/>VNDB v2 + Bangumi v0"]
+        Server --> DB
+        Server --> Scanner
+        Server --> Scraper
+    end
+    subgraph WinPC["Windows PC 本机"]
+        Agent["agent.py (127.0.0.1:18765)<br/>主动出站长轮询 Relay Bridge"]
+        Tools["Bandizip / 7-Zip / tar.exe<br/>LEProc / NTLEA · 引擎自愈"]
+        LocalLib["本地游戏库<br/>C:\\Games\\VisualNovels"]
+        Agent --> Tools
+        Agent --> LocalLib
+    end
+
+    Browser <-->|"HTTP REST / SSE-like Poll"| Server
+    Agent <-->|"Outbound Long-Poll<br/>/api/agent_bridge/*"| Server
+    Agent -.->|"SMB 只读拉取归档<br/>\\\\nas.local\\games"| NAS
+```
+
+### 📂 推荐目录结构
+
+NAS 游戏库（例如挂载在 `/mnt/tank/games`，容器内映射为 `/data/library`）：
+
+```text
+/mnt/tank/games/
+├── 00_Index/                      # (可选) 手动索引与密码表
+│   └── GAME_INDEX.md
+├── 00_Manager/                    # GalVault 运行目录（仅此目录需写权限）
+│   ├── server/                    # 复制本仓库 server/ 目录至此
+│   ├── app_data/                  # 自动生成 galvault.db；可放置 library_seeds.json
+│   └── covers/                    # 自动缓存刮削封面 <id>.jpg
+├── 01_Mega_Collections/           # 多作合集 / .tgz 社团合集包
+│   └── Key_Classics_Pack/
+│       ├── CONTENTS_AND_PASSWORD.md  # (可选) 合集内容与密码缓存
+│       ├── 001.tgz
+│       └── 002.tgz
+├── 02_Series/                     # 系列归档 (<SeriesName>/<Archive>)
+│   └── Science_Adventure/
+│       └── Steins_Gate.7z
+├── 03_Single_Games/               # 单作压缩包
+│   ├── CLANNAD_Full_Voice.7z
+│   └── Rewrite_Plus.rar
+└── 04_Tools_and_Media/            # (可选) 补丁、OST、工具等
+```
+
+### 🚀 快速部署指南
+
+#### 1. 在 TrueNAS SCALE / Community Edition (24.10 / 25.04+) 上通过 YAML 部署
+
+1. 将本仓库中的 `server/` 目录复制到 NAS 上的 `/mnt/tank/games/00_Manager/server/`（请将 `/mnt/tank/games` 替换为你实际的存储池路径）。
+2. 登录 TrueNAS Web 后台 → **Apps** → **Discover Apps** → 右上角 **Install via YAML**（或 **Custom App**）。
+3. **Application Name** 填写 `galvault`，粘贴根目录的 [docker-compose.yml](./docker-compose.yml) 并修改两处卷挂载路径：
+
+```yaml
+services:
+  galvault:
+    image: python:3.12-slim
+    container_name: galvault
+    restart: unless-stopped
+    working_dir: /data/library/00_Manager/server
+    command: ["python3", "-u", "server.py"]
+    ports:
+      - "8899:8899"
+    environment:
+      - TZ=Asia/Shanghai
+      - GAL_ROOT=/data/library
+      - GAL_APP_DATA=/app_data
+      - GAL_COVERS_DIR=/data/library/00_Manager/covers
+      - GAL_PORT=8899
+    volumes:
+      - /mnt/tank/games:/data/library
+      - /mnt/tank/games/00_Manager/app_data:/app_data
+```
+
+4. 点击 **Save** 启动，浏览器访问 `http://<YOUR_NAS_IP>:8899` 即可使用。
+
+#### 2. 离线 Docker 镜像构建（当 NAS 无法访问 Docker Hub 时）
+
+如果你的 NAS 处于受限网络环境，无法直接拉取 `python:3.12-slim`，可以在任意一台可联网（或配置了代理）的电脑上运行内置脚本生成离线构建上下文：
+
+```bash
+python scripts/build_offline_image.py \
+  --image library/python \
+  --tag 3.12-slim \
+  --arch amd64 \
+  --out ./image_build
+  # 如需代理可追加: --proxy http://127.0.0.1:8080
+```
+
+将生成的 `image_build/`（包含 `rootfs.tar` 与 `Dockerfile`）复制到 NAS 的 `/mnt/tank/games/00_Manager/image_build/`，随后取消 `docker-compose.yml` 中 `build:` 段的注释即可完全离线构建启动。
+
+#### 3. 配置 Windows 本机助手 (`agent/`)
+
+1. 将 `agent/` 目录复制到 Windows 电脑任意位置（需 Python 3.10+）。
+2. 复制 `agent/config.example.json` 为 `agent/config.json`（首次运行 `agent.py` 时若不存在也会自动生成），按实际环境修改：
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 18765,
+  "local_root": "C:\\Games\\VisualNovels",
+  "nas_smb_root": "\\\\nas.local\\games",
+  "server_url": "http://nas.local:8899",
+  "bz_path": "C:\\Program Files\\Bandizip\\bz.exe",
+  "sevenzip_path": "C:\\Program Files\\7-Zip\\7z.exe",
+  "le_proc_path": "",
+  "collection_folders": []
+}
+```
+
+3. 运行方式：
+   - 调试/查看日志：双击 `agent/start_agent.bat`
+   - 静默后台运行（无黑框，可加入 `shell:startup` 开机自启）：双击 `agent/start_agent_silent.vbs`
+4. 助手启动后会自动扫描本地游戏库并同步到 NAS，网页端右上角指示灯会变为绿色 **“本机助手在线”**。
+
+#### 4. 可选：自定义元数据种子与解压密码
+
+为了保证代码仓库清洁与隐私安全，GalVault 不硬编码任何个人合集或密码。你可以通过以下任意方式在运行时注入：
+
+- **JSON 配置文件（推荐）**：参考 `server/library_seeds.example.json`，在 `<APP_DATA_DIR>/library_seeds.json`（或 `packs_config.json`）中配置合集社团、本地子作品标题映射及归档密码（该文件已被 `.gitignore` 忽略）。
+- **Markdown 索引文件**：在 `<GAL_ROOT>/00_Index/GAME_INDEX.md` 或各合集包内的 `CONTENTS_AND_PASSWORD.md` 中维护表格与密码。
+- **文件名自动识别**：归档名包含 `_PW<密码>` 时自动提取。
+
+### ⚙️ 环境变量说明
+
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `GAL_ROOT` | `/data/library` | NAS 游戏库根目录（容器内路径） |
+| `GAL_APP_DATA` | `<GAL_ROOT>/00_Manager/app_data` | SQLite 数据库与可选 `library_seeds.json` 目录 |
+| `GAL_COVERS_DIR` | `<GAL_ROOT>/00_Manager/covers` | 刮削封面本地缓存目录 |
+| `GAL_SEEDS_FILE` | *(空)* | 可选：自定义种子/密码 JSON 文件的绝对路径 |
+| `GAL_PORT` | `8899` | Web 服务监听端口 |
+| `AUTO_SCAN_ON_BOOT` | `0` | 设为 `1` 时每次启动自动执行一次增量 NAS 扫描 |
+| `HTTP_PROXY` / `HTTPS_PROXY` | *(空)* | 可选：供 VNDB / Bangumi 元数据刮削使用的代理 |
+
+### 🔌 REST API 一览
+
+#### 服务端 API (`:8899`)
+- `GET /api/stats` — 获取库统计信息（总数、本机/NAS 数量与占用 GB、刮削进度）
+- `GET /api/items` — 多条件搜索与筛选（支持 `q`, `location`, `item_type`, `play_status`, `favorite`, `scraped`, `parent_pack`, `sort`）
+- `GET /api/items/<id>` — 获取单个条目完整详情
+- `PATCH /api/items/<id>` — 更新标题、社团、密码、收藏、游玩状态或个人备注
+- `POST /api/scan` — 触发只读 NAS 归档与 `.tgz` 深度扫描
+- `POST /api/local/sync` — 接收 Windows 本机助手上传的本地库存清单并与 NAS 条目自动关联
+- `POST /api/items/<id>/scrape` — 自动刮削单个作品（VNDB v2 + Bangumi v0）
+- `GET /api/scrape/candidates?q=<keyword>` — 并行检索 VNDB 与 Bangumi 候选词条
+- `POST /api/items/<id>/apply_candidate` — 应用手动选中的候选词条并下载封面
+- `POST /api/scrape/batch` / `GET /api/scrape/status` / `POST /api/scrape/stop` — 后台限速批量刮削控制
+- `POST /api/agent_bridge/poll` & `/api/agent_bridge/result` — 本机助手出站长轮询桥接通道
+- `GET|POST /api/agent_relay/api/*` — 浏览器同源中继控制通道
+
+#### 本机助手 API (`127.0.0.1:18765` 或经 `/api/agent_relay`)
+- `GET /api/ping` — 健康检查、版本号、路径与目标盘剩余空间
+- `GET /api/local` — 扫描本机游戏目录（不写入服务端）
+- `GET /api/tasks` — 查询近期串行拉取/解压任务进度
+- `POST /api/sync` — 扫描本机并推送至 NAS 服务端
+- `POST /api/launch` — 一键启动游戏（支持自愈与 Locale Emulator / NTLEA 转区）
+- `POST /api/open_dir` — 在 Windows 资源管理器中打开游戏目录
+- `POST /api/install` — 加入串行拉取与解压队列（自动校验 ASCII 目录名与磁盘空间）
+
+### 🔒 隐私与开源安全自检
+
+在提交代码或二次开发前，可运行内置审计脚本检查是否存在意外泄露的配置文件、数据库、日志或私网 IP：
+
+```bash
+python scripts/verify_no_pii.py --root .
+# 如需校验个人敏感词，请将词表保存在仓库外部路径：
+python scripts/verify_no_pii.py --root . --blocklist-file /path/outside/repo/my_blocklist.txt
+```
+
+---
+
+## 📖 English
+
+**GalVault** is a self-hosted, **zero-dependency** visual novel library manager and dual-end poster wall built for **NAS (TrueNAS SCALE / Community Edition 24.10 & 25.04+, Synology, Unraid, or any Docker host) + Windows PC**.
+
+### ✨ Key Highlights
+
+- **100% Python 3.10+ Standard Library**: Zero third-party `pip` or `npm` packages on both Server and Windows Agent. Boots in under 0.5 seconds on official `python:3.12-slim`.
+- **Strictly Read-Only Against Game Archives**: Only writes SQLite (`galvault.db`) and cover caches inside `00_Manager/`.
+- **Deep `.tgz` Archive Indexing**: Peeks the first `512–2048` bytes of GNU/USTAR/PAX tar headers inside `.tgz` mega-packs without extracting gigabytes of archives.
+- **Dual Metadata Scraping (VNDB Kana API v2 + Bangumi API v0)**: Automatic query cleaning, bilingual metadata merging, rate-limited background batch scraping, and interactive manual matching.
+- **SFW Privacy Blur**: One-click global cover blur with `Alt`-hover temporary peek.
+- **PNA-Proof Long-Poll Agent Relay Bridge**: Bypass Chromium's Private Network Access restrictions on LAN HTTP origins (`http://<YOUR_NAS_IP>:8899`) and control your Windows PC from any LAN browser, phone, or tablet.
+- **Smart Windows Helper Agent**:
+  - Automatic structural collection folder detection (`_Collection`, `_Pack`, `collection_folders`, or multi-subgame directory layout);
+  - Serial pull & extract queue supporting **Bandizip CLI (`bz.exe`)**, **7-Zip CLI (`7z.exe`)**, and Windows built-in **`tar.exe`** with disk-space safety checks and pure-ASCII folder enforcement;
+  - Pre-launch self-healing (Majiro corrupted font-cache cleanup on crash dump + Artemis `.pfs` split-volume verification);
+  - Built-in **Locale Emulator (`LEProc.exe`)** and **NTLEA (`ntleac.exe`)** launch integration.
+
+### 🚀 Quick Start
+
+1. **Deploy the NAS Server**:
+   Copy `server/` to `/mnt/tank/games/00_Manager/server/` on your NAS, adjust the volume paths in `docker-compose.yml`, and launch via TrueNAS **Apps → Install via YAML** or `docker compose up -d`.
+2. **Offline Docker Build (Optional)**:
+   If your NAS cannot access Docker Hub, run `python scripts/build_offline_image.py --out ./image_build` on an internet-connected machine, copy `image_build/` to your NAS, and uncomment the `build:` block in `docker-compose.yml`.
+3. **Start the Windows Local Agent**:
+   Copy `agent/config.example.json` to `agent/config.json`, configure `local_root`, `nas_smb_root`, and `server_url`, then run `agent/start_agent.bat` (or `agent/start_agent_silent.vbs` for silent background startup).
+4. **Optional Seeds & Archive Passwords**:
+   Copy `server/library_seeds.example.json` to `<APP_DATA_DIR>/library_seeds.json` (gitignored) to define optional pack metadata, local sub-game title mappings, or archive passwords.
+
+### 📄 License
+
+Released under the [MIT License](./LICENSE).
