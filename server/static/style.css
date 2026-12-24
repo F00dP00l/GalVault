@@ -1247,7 +1247,7 @@ body.sfw-blur.alt-pressed .modal-cover-wrap:hover .modal-cover-img {
 .compact-table {
   width: 100%;
   border-collapse: collapse;
-  min-width: 820px;
+  min-width: 760px;
 }
 .compact-table th {
   position: sticky;
@@ -1418,6 +1418,9 @@ body.sfw-blur.alt-pressed .modal-cover-wrap:hover .modal-cover-img {
   grid-template-columns: 225px 1fr;
   gap: 24px;
   align-items: start;
+}
+.modal-hero.modal-hero-no-cover {
+  grid-template-columns: 1fr;
 }
 
 .modal-cover-col {

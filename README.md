@@ -10,7 +10,7 @@
 ![Docker & TrueNAS](https://img.shields.io/badge/TrueNAS%2024.10%2F25.04%2B-Ready-6366f1)
 ![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b)
 
-[简体中文](#-简体中文) · [English](#-english)
+[简体中文](#-简体中文) · [English](#-english) · [🤖 AI Agent 自动整理手册 (`AGENT.md`)](./AGENT.md)
 
 </div>
 
@@ -22,6 +22,10 @@
 
 - **零第三方依赖**：服务端与 Windows 本机助手均采用 **100% 纯 Python 3.10+ 标准库** 编写，前端为纯原生 HTML5 / CSS3 / ES6，无任何 `pip`、`npm` 或外部 CDN 依赖，冷启动耗时 `< 0.5s`。
 - **对游戏库严格只读**：服务端仅在 `00_Manager/` 目录内读写 SQLite 数据库与封面缓存，对所有归档目录严格只读。
+
+> [!TIP]
+> **🤖 想让你的 AI Agent 自动帮你完成全库整理与部署？**  
+> 本仓库内置了完整的 [**`AGENT.md`（AI Agent 实战操作手册与一键提示词）**](./AGENT.md)。你可以直接将其交给 **Antigravity、Claude Code、Cursor、Codex、Gemini CLI** 等任意 AI 编程助手，让它按规范完成：只读盘点与压缩包魔数检测、**重命名前全量解压密码抢救**、引擎安全纯 ASCII 目录整理、Windows 逐一启动验活与自愈，以及 GalVault 双端部署与海报墙刮削（支持先审批方案再动文件）。
 
 ### ✨ 核心特性
 
@@ -219,6 +223,10 @@ python scripts/verify_no_pii.py --root . --blocklist-file /path/outside/repo/my_
 ## 📖 English
 
 **GalVault** is a self-hosted, **zero-dependency** visual novel library manager and dual-end poster wall built for **NAS (TrueNAS SCALE / Community Edition 24.10 & 25.04+, Synology, Unraid, or any Docker host) + Windows PC**.
+
+> [!TIP]
+> **🤖 Want your AI Agent to organize your entire library & deploy GalVault automatically?**  
+> Hand [**`AGENT.md` (AI Agent Playbook & Copy-Paste Prompt)**](./AGENT.md) directly to **Antigravity, Claude Code, Cursor, Codex, or Gemini CLI**. It guides your agent step-by-step through read-only auditing, pre-rename archive password harvesting, engine-safe pure-ASCII normalization, sequential Windows launch verification & self-healing, and full GalVault deployment — with a mandatory approval checkpoint before any file is moved or renamed.
 
 ### ✨ Key Highlights
 

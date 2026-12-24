@@ -110,7 +110,7 @@
 
         <!-- View Mode Switcher -->
         <div class="view-switcher" role="group" aria-label="视图切换">
-          <button type="button" id="viewGridBtn" class="view-btn active" title="海报墙视图" aria-pressed="true">
+          <button type="button" id="viewGridBtn" class="view-btn active" title="海报墙视图（启用中文译名与头图）" aria-pressed="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3" y="3" width="7" height="7" rx="1.5" />
               <rect x="14" y="3" width="7" height="7" rx="1.5" />
@@ -118,7 +118,7 @@
               <rect x="14" y="14" width="7" height="7" rx="1.5" />
             </svg>
           </button>
-          <button type="button" id="viewTableBtn" class="view-btn" title="紧凑列表视图（适合浏览大合集子项）" aria-pressed="false">
+          <button type="button" id="viewTableBtn" class="view-btn" title="原始归档列表视图（仅显示原始路径/文件名，不加载译名与头图）" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <line x1="8" y1="6" x2="21" y2="6" />
               <line x1="8" y1="12" x2="21" y2="12" />
@@ -331,12 +331,11 @@
     <section id="posterGrid" class="poster-grid" aria-label="作品海报墙"></section>
 
     <!-- Compact Table Container -->
-    <section id="tableWrap" class="table-wrap hidden" aria-label="作品紧凑列表">
+    <section id="tableWrap" class="table-wrap hidden" aria-label="原始归档列表">
       <table class="compact-table">
         <thead>
           <tr>
-            <th class="col-thumb">封面</th>
-            <th class="col-title">作品标题 / 路径标识</th>
+            <th class="col-title">原始目录 / 归档文件名</th>
             <th class="col-type">类型 / 所属合集</th>
             <th class="col-loc">存储位置</th>
             <th class="col-size">体积</th>

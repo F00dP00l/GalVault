@@ -181,7 +181,7 @@
     return "";
   }
 
-  function getPrimaryTitle(item) {
+  function getPosterPrimaryTitle(item) {
     return (item.title_cn || "").trim()
       || (item.title_jp || "").trim()
       || (item.title_en || "").trim()
@@ -189,14 +189,42 @@
       || `#${item.id}`;
   }
 
-  function getSecondaryTitle(item) {
-    const primary = getPrimaryTitle(item);
+  function getPosterSecondaryTitle(item) {
+    const primary = getPosterPrimaryTitle(item);
     const candidates = [item.title_jp, item.title_en, item.romaji_key];
     for (const c of candidates) {
       const t = (c || "").trim();
       if (t && t !== primary) return t;
     }
     return "";
+  }
+
+  function getRawIdentifier(item) {
+    const localRel = (item.local_rel_path || "").trim();
+    if (localRel) return localRel;
+    const nasRel = (item.nas_rel_path || "").trim();
+    if (item.item_type === "tgz_subitem" && nasRel) {
+      return nasRel;
+    }
+    if (nasRel) {
+      const parts = nasRel.split(/[\\/]/).filter(Boolean);
+      return parts.length > 0 ? parts[parts.length - 1] : nasRel;
+    }
+    return (item.romaji_key || "").trim() || `#${item.id}`;
+  }
+
+  function getRawSubtitle(item) {
+    const primary = getRawIdentifier(item);
+    const parts = [];
+    const inner = (item.inner_archive_name || "").trim();
+    const nasRel = (item.nas_rel_path || "").trim();
+    const titleJp = (item.title_jp || "").trim();
+    const romaji = (item.romaji_key || "").trim();
+    if (inner && inner !== primary) parts.push(inner);
+    if (nasRel && nasRel !== primary) parts.push(nasRel);
+    if (titleJp && titleJp !== primary && !parts.includes(titleJp)) parts.push(titleJp);
+    if (parts.length === 0 && romaji && romaji !== primary) parts.push(romaji);
+    return parts.join(" · ");
   }
 
   function extractTgzBadge(item) {
@@ -543,8 +571,8 @@
      ======================================================================== */
 
   function renderPlaceholderHtml(item) {
-    const title = getPrimaryTitle(item);
-    const sub = getSecondaryTitle(item) || item.romaji_key || "";
+    const title = getPosterPrimaryTitle(item);
+    const sub = getPosterSecondaryTitle(item) || item.romaji_key || "";
     const chip = (item.developer || item.parent_pack || TYPE_LABELS[item.item_type] || "GalVault")
       .replace(/_/g, " ");
     return `
@@ -595,8 +623,8 @@
       card.className = "poster-card";
       card.dataset.id = String(item.id);
 
-      const primary = getPrimaryTitle(item);
-      const secondary = getSecondaryTitle(item);
+      const primary = getPosterPrimaryTitle(item);
+      const secondary = getPosterSecondaryTitle(item);
       const locInfo = LOCATION_META[item.location] || LOCATION_META.nas;
       const coverSrc = getCoverSrc(item);
       const rating = Number(item.rating) || 0;
@@ -672,10 +700,9 @@
       const tr = document.createElement("tr");
       tr.dataset.id = String(item.id);
 
-      const primary = getPrimaryTitle(item);
-      const sub = item.inner_archive_name || getSecondaryTitle(item) || item.romaji_key || "";
+      const rawName = getRawIdentifier(item);
+      const sub = getRawSubtitle(item);
       const locInfo = LOCATION_META[item.location] || LOCATION_META.nas;
-      const coverSrc = getCoverSrc(item);
       const rating = Number(item.rating) || 0;
       const sizeStr = getDisplaySize(item) || "--";
       const playStatus = item.play_status || "unplayed";
@@ -687,20 +714,12 @@
 
       tr.innerHTML = `
         <td>
-          <div class="table-thumb">
-            ${coverSrc
-              ? `<img class="table-thumb-img" src="${escapeHtml(coverSrc)}" alt="" loading="lazy" />`
-              : `<div class="table-thumb-ph ${getGradientClass(item)}">${escapeHtml(primary.slice(0, 2))}</div>`
-            }
-          </div>
-        </td>
-        <td>
-          <div class="table-title-main">
+          <div class="table-title-main" title="${escapeHtml(rawName)}">
             ${isFav ? `<span style="color:#f43f5e" title="已收藏">♥</span>` : ""}
-            <span>${escapeHtml(primary)}</span>
+            <span>${escapeHtml(rawName)}</span>
             ${item.password ? `<span class="badge badge-pwd" title="解压密码：${escapeHtml(item.password)}">🔑</span>` : ""}
           </div>
-          <div class="table-title-sub" title="${escapeHtml(sub)}">${escapeHtml(sub)}</div>
+          ${sub ? `<div class="table-title-sub" title="${escapeHtml(sub)}">${escapeHtml(sub)}</div>` : ""}
         </td>
         <td>
           <div style="display:flex;flex-direction:column;gap:3px;align-items:flex-start;">
@@ -732,16 +751,6 @@
           </div>
         </td>
       `;
-
-      const img = tr.querySelector(".table-thumb-img");
-      if (img) {
-        img.addEventListener("error", () => {
-          const box = img.parentNode;
-          if (box) {
-            box.innerHTML = `<div class="table-thumb-ph ${getGradientClass(item)}">${escapeHtml(primary.slice(0, 2))}</div>`;
-          }
-        });
-      }
 
       frag.appendChild(tr);
     }
@@ -788,7 +797,9 @@
     const nextFav = Number(item.favorite) === 1 ? 0 : 1;
     try {
       await patchItem(id, { favorite: nextFav }, { silent: true });
-      showToast(nextFav ? `已收藏《${getPrimaryTitle(item)}》` : "已取消收藏", "info", 2200);
+      const isPosterMode = state.viewMode === "grid";
+      const displayName = isPosterMode ? getPosterPrimaryTitle(item) : getRawIdentifier(item);
+      showToast(nextFav ? `已收藏《${displayName}》` : "已取消收藏", "info", 2200);
       if (state.filters.statusMode === "favorite" && nextFav === 0) {
         loadItems();
       }
@@ -846,10 +857,13 @@
   }
 
   function renderDetailModal(item) {
-    const primary = getPrimaryTitle(item);
-    const secondary = getSecondaryTitle(item);
+    const isPosterMode = state.viewMode === "grid";
+    const primary = isPosterMode ? getPosterPrimaryTitle(item) : getRawIdentifier(item);
+    const secondary = isPosterMode
+      ? getPosterSecondaryTitle(item)
+      : ((item.title_jp || "").trim() && (item.title_jp || "").trim() !== primary ? (item.title_jp || "").trim() : "");
     const locInfo = LOCATION_META[item.location] || LOCATION_META.nas;
-    const coverSrc = getCoverSrc(item);
+    const coverSrc = isPosterMode ? getCoverSrc(item) : "";
     const tags = parseTags(item.tags);
     const exes = parseExes(item.local_exes);
     const rating = Number(item.rating) || 0;
@@ -874,13 +888,16 @@
       localSizeStr ? `本机 ${localSizeStr}` : "",
       nasSizeStr ? `NAS ${nasSizeStr}` : "",
     ].filter(Boolean).join(" / ") || "未知";
-    const searchSeed = (item.title_jp || item.title_cn || item.romaji_key || "").trim();
+    const searchSeed = isPosterMode
+      ? (item.title_jp || item.title_cn || item.romaji_key || "").trim()
+      : (item.title_jp || item.romaji_key || "").trim();
     const descText = (item.description || "").trim();
     const descLong = descText.length > 220;
 
     dom.modalBody.innerHTML = `
       <!-- Hero Section -->
-      <div class="modal-hero">
+      <div class="modal-hero ${isPosterMode ? "" : "modal-hero-no-cover"}">
+        ${isPosterMode ? `
         <div class="modal-cover-col">
           <div class="modal-cover-wrap">
             ${coverSrc
@@ -898,6 +915,7 @@
             ${!item.vndb_id && !item.bgm_id ? `<span class="ext-chip">尚未关联外部词条</span>` : ""}
           </div>
         </div>
+        ` : ""}
 
         <div class="modal-info-col">
           <div class="modal-badges-row">
@@ -906,6 +924,8 @@
               ${escapeHtml(TYPE_LABELS[item.item_type] || item.item_type || "作品")}
             </span>
             ${item.parent_pack ? `<span class="badge badge-type">合集：${escapeHtml(item.parent_pack.replace(/_/g, " "))}</span>` : ""}
+            ${!isPosterMode && item.vndb_id ? `<span class="ext-chip">VNDB · ${escapeHtml(item.vndb_id)}</span>` : ""}
+            ${!isPosterMode && item.bgm_id ? `<span class="ext-chip">BGM · ${escapeHtml(item.bgm_id)}</span>` : ""}
           </div>
 
           <h2 class="modal-title" id="modalPrimaryTitle">${escapeHtml(primary)}</h2>
