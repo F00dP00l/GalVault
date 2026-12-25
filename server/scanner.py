@@ -14,12 +14,33 @@ import gzip
 import json
 import os
 import re
+import tarfile
 import time
+import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 import db
 
 ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".iso", ".tar", ".tgz", ".gz"}
+
+_ENGINE_SUBDIRS = {
+    "data",
+    "savedata",
+    "save",
+    "plugin",
+    "dll",
+    "bgm",
+    "voice",
+    "movie",
+    "pac",
+    "renpy",
+    "lib",
+    "game",
+    "www",
+    "bepinex",
+    "monobleedingedge",
+}
+_INNER_ARCHIVE_EXTS = {".rar", ".7z", ".zip"}
 
 _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -372,6 +393,133 @@ def parse_tgz_inner_name(inner_name: str) -> Dict[str, str]:
         "title_jp": title_jp,
         "title_cn": title_cn,
     }
+
+
+def _fix_zip_filename(info: zipfile.ZipInfo) -> str:
+    name = info.filename
+    if info.flag_bits & 0x800:
+        return name
+    try:
+        raw = name.encode("cp437")
+    except UnicodeEncodeError:
+        return name
+    for enc in ("utf-8", "gbk", "cp932"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return name
+
+
+def _is_engine_subdir(name: str) -> bool:
+    low = name.strip().lower()
+    return low in _ENGINE_SUBDIRS or low.endswith("_data")
+
+
+def inspect_archive_subitems(full_archive_path: str) -> Optional[List[Dict[str, Any]]]:
+    """
+    Inspect a multi-game archive (.zip, .tar, .tgz, .tar.gz) using stdlib only.
+    Returns None for unsupported formats (.rar, .7z, etc.) so callers can delegate
+    to the Windows Local Agent. Returns a list of subitem dicts only when >= 2
+    genuine sub-game folders or inner archives exist; otherwise returns [].
+    """
+    if not full_archive_path or not os.path.isfile(full_archive_path):
+        return None
+
+    low_path = full_archive_path.lower()
+    raw_entries: List[Tuple[List[str], bool, int]] = []
+
+    if low_path.endswith(".zip"):
+        try:
+            with zipfile.ZipFile(full_archive_path, "r") as zf:
+                for info in zf.infolist():
+                    raw_name = _fix_zip_filename(info)
+                    clean = raw_name.replace("\\", "/").lstrip("./").strip("/")
+                    if not clean:
+                        continue
+                    parts = [p for p in clean.split("/") if p and p != "."]
+                    if not parts or parts[0] == "__MACOSX":
+                        continue
+                    raw_entries.append((parts, info.is_dir(), int(info.file_size or 0)))
+        except Exception:
+            return []
+    elif low_path.endswith((".tar", ".tgz", ".tar.gz")):
+        try:
+            with tarfile.open(full_archive_path, "r:*") as tf:
+                for member in tf.getmembers():
+                    clean = (member.name or "").replace("\\", "/").lstrip("./").strip("/")
+                    if not clean:
+                        continue
+                    parts = [p for p in clean.split("/") if p and p != "."]
+                    if not parts or parts[0] == "__MACOSX":
+                        continue
+                    raw_entries.append((parts, member.isdir(), int(member.size or 0)))
+        except Exception:
+            return []
+    else:
+        return None
+
+    if not raw_entries:
+        return []
+
+    # Strip a single common outer directory if all entries share one root folder
+    prefix_chain: List[str] = []
+    top_names = {parts[0] for parts, _, _ in raw_entries}
+    if len(top_names) == 1 and any(len(parts) > 1 for parts, _, _ in raw_entries):
+        outer = next(iter(top_names))
+        prefix_chain.append(outer)
+        stripped: List[Tuple[List[str], bool, int]] = []
+        for parts, is_dir, sz in raw_entries:
+            if len(parts) > 1:
+                stripped.append((parts[1:], is_dir, sz))
+        raw_entries = stripped
+
+    if not raw_entries:
+        return []
+
+    folder_bytes: Dict[str, int] = {}
+    inner_archives: Dict[str, Tuple[str, int]] = {}
+
+    for parts, is_dir, sz in raw_entries:
+        top = parts[0]
+        if len(parts) == 1 and not is_dir:
+            ext = os.path.splitext(top)[1].lower()
+            if ext in _INNER_ARCHIVE_EXTS:
+                stem = os.path.splitext(top)[0]
+                inner_archives[top] = (stem, sz)
+        else:
+            if _is_engine_subdir(top):
+                continue
+            folder_bytes[top] = folder_bytes.get(top, 0) + (0 if is_dir else sz)
+
+    subitems: List[Dict[str, Any]] = []
+    for folder_name, b_sum in folder_bytes.items():
+        sub_path = "/".join(prefix_chain + [folder_name])
+        subitems.append(
+            {
+                "name": folder_name,
+                "sub_path": sub_path,
+                "size_gb": round(b_sum / (1024 ** 3), 2),
+                "is_inner_archive": False,
+            }
+        )
+
+    for fn, (stem, sz) in inner_archives.items():
+        sub_path = "/".join(prefix_chain + [fn])
+        subitems.append(
+            {
+                "name": stem or fn,
+                "sub_path": sub_path,
+                "size_gb": round(sz / (1024 ** 3), 2),
+                "is_inner_archive": True,
+            }
+        )
+
+    if len(subitems) < 2:
+        return []
+
+    subitems.sort(key=lambda x: x["name"].lower())
+    return subitems
 
 
 def _file_size_gb(path: str) -> float:

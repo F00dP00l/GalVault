@@ -76,8 +76,9 @@
      - `37 7A BC AF 27 1C` → **7z**
      - `1F 8B` → **GZIP / `.tgz`**
    - 识别被网盘防和谐改名的伪装扩展名（例如 `.rarar` → `.rar`、`.7zz` → `.7z`、`.zi` → `.zip`，或头部实为 `7z`/`RAR` 的假 `.mp4`），将其列入 Phase 1 修复提案。
-3. **`.tgz` 大合集流式文件头索引（秒级盘点，无需解压）**
+3. **`.tgz` 大合集流式文件头索引与多作归档子项透视（无需盲目全量解压）**
    - 对于数十 GB 的 `.tgz` 合集（如 `Key_Classics_Pack/001.tgz`、`002.tgz`），使用 Python 标准库 `gzip.open(..., "rb")` 仅流式读取前 `512–2048` 字节 tar 文件头，解析标准 `USTAR`、GNU `././@LongLink` 与 `PAX` 扩展头中的真实内部归档名与发售日，生成该合集目录下的 `CONTENTS_AND_PASSWORD.md` 索引缓存（GalVault `server/scanner.py` 会原生优先读取此文件）。
+   - **多作大包处理建议（v1.2 定向选解 vs. 物理拆分）**：遇到包含多部独立作品的巨型压缩包（如 `Key_Classics_Pack.zip` / `.7z` / `.rar`）时，可优先利用 GalVault v1.2 的 **包内子作品透视与定向提取**（`GET /api/items/<id>/subitems` + `POST /api/install` 传入 `sub_path`）实现“按需只解压单部作品”，无需在本机释放几十 GB 临时空间；若用户明确希望按单作独立维护或在海报墙中分别展示每部子作，则可在 Phase 1 提案中建议按磁盘预算逐一拆分为纯 ASCII 单作归档后再经 `7z t` / `bz t` 校验入库。
 4. **全量密码提取与加密标志验证**
    - 扫描文件名、父目录名、伴随 `.txt` / `.md` 文本中的密码模式（`密码`、`解压码`、`提取码`、`password`、`pw`、`_PW<token>`）。
    - 使用 `7z l -slt <archive>` 或 `bz l <archive>`（或解析 ZIP General Purpose Bit Flag 第 0 位）确认归档是否加密；若已加密但尚未提取到密码，在 Phase 1 报告中标红提醒用户补充。
@@ -116,7 +117,8 @@ C:\Games\VisualNovels\
 ├── 00_Manager/                       # GalVault 唯一写权限目录
 │   ├── server/
 │   ├── app_data/                     # galvault.db + 可选 library_seeds.json
-│   └── covers/                       # 刮削封面缓存 <id>.jpg
+│   ├── covers/                       # 刮削封面缓存 <id>.jpg
+│   └── saves/                        # (v1.2) 云端存档快照 <save_key>/*.zip
 ├── 01_Mega_Collections/              # 多作合集 / .tgz 社团合集
 │   └── Key_Classics_Pack/
 │       ├── CONTENTS_AND_PASSWORD.md
@@ -217,17 +219,22 @@ C:\Games\VisualNovels\
      # 如需代理可追加: --proxy http://127.0.0.1:8080
      ```
      将生成的 `image_build/` 复制到 NAS 的 `00_Manager/image_build/` 并启用 `docker-compose.yml` 中的 `build:` 段离线构建。
-2. **配置 Windows 本机助手 (`agent/`) 与开机静默自启**
-   - 复制 `agent/config.example.json` 为 `agent/config.json`，填写 `local_root`、`nas_smb_root`、`server_url`、`bz_path`/`sevenzip_path`、`le_proc_path` 与可选 `collection_folders`。
+2. **配置 Windows 本机助手 (`agent/`)、系统托盘与开机静默自启**
+   - 复制 `agent/config.example.json` 为 `agent/config.json`，填写 `local_root`、`nas_smb_root`、`server_url`、`bz_path`/`sevenzip_path`、`le_proc_path`、可选 `collection_folders`、以及 `enable_tray: true`（纯 `ctypes` 原生 Windows 系统托盘图标，右键快捷打开海报墙/目录/同步）和可选 `agent_token`（开启访问锁时与服务端 `GAL_AGENT_TOKEN` 对齐）。
    - 将 `agent/start_agent_silent.vbs` 的快捷方式放入 Windows 启动目录（按 `Win+R` 输入 `shell:startup`，对应 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`）。
    - 启动后，本机助手会主动通过出站长轮询中继桥（`/api/agent_bridge/poll`）连接 NAS 服务端，突破 Chromium 局域网 HTTP 的 PNA 限制，网页右上角指示灯变绿即表示就绪。
-3. **导入种子、触发双端扫描与海报墙元数据刮削**
+3. **导入种子、触发双端扫描、海报墙刮削与 v1.2 日常运维能力**
    - 将 Phase 0/2 生成的密码与标题映射写入 `<GAL_ROOT>/00_Index/GAME_INDEX.md` 及 `<APP_DATA_DIR>/library_seeds.json`。
    - 依次调用（或在网页端点击）：
      1. `POST http://<YOUR_NAS_IP>:8899/api/scan`（只读扫描 NAS 归档与 `.tgz` 头部）
      2. `POST http://127.0.0.1:18765/api/sync`（推送本机已装游戏与可执行文件清单）
      3. `POST http://<YOUR_NAS_IP>:8899/api/scrape/batch`（VNDB v2 + Bangumi v0 双源限速刮削，封面自动缓存至 `00_Manager/covers/<id>.jpg`）
    - 对未自动命中或需微调的作品，使用 `GET /api/scrape/candidates?q=<keyword>` + `POST /api/items/<id>/apply_candidate` 或 `PATCH /api/items/<id>` 精准补全。
+   - **v1.2 进阶运维工作流**：
+     - **双向冷归档 (`Local ⇄ NAS`)**：本机通关作品可在详情弹窗通过 `POST /api/archive_to_nas` 自动预备份存档、打包 UTF-8 ZIP 上传回 NAS，经尺寸/文件数/CRC 三重校验通过后释放本地空间并 100% 保留元数据与时长；
+     - **自动时长统计与云端存档同步**：通过 GalVault 启动的游戏会自动基于 Win32 `CreateToolhelp32Snapshot` 追踪游玩时长并在退出时 SHA-256 去重备份存档至 `00_Manager/saves/`（支持随时在弹窗一键回滚恢复）；
+     - **VNDB 空间查重顾问**：刮削完成后点击顶栏 `空间查重`（`GET /api/duplicates`）以只读方式审查双端并存副本、同 `vndb_id` 多版本重复项及合集包重叠；
+     - **可选访问口令锁**：可在顶栏 `访问锁` 或环境变量 `GAL_PIN` 启用 PBKDF2-SHA256 访问保护。
 4. **最终交付验收清单**
    - 所有本机与 NAS 物理路径 100% 纯 ASCII，所有本机游戏均完成 Phase 3 启动验活；
    - `00_Index/GAME_INDEX.md` 与 `library_seeds.json` 完整保存了全部加密归档密码；
@@ -295,8 +302,9 @@ Hard requirements:
      - `37 7A BC AF 27 1C` → **7z**
      - `1F 8B` → **GZIP / `.tgz`**
    - Flag obfuscated extensions (e.g., `.rarar` → `.rar`, `.7zz` → `.7z`, `.zi` → `.zip`, or fake `.mp4` files with a `7z`/`RAR` header) for repair in Phase 1.
-3. **Stream `.tgz` Mega-Pack Tar Headers in Seconds**
+3. **Stream `.tgz` Mega-Pack Tar Headers & Handle Multi-Game Archives Smartly**
    - For multi-GB `.tgz` collections (e.g., `Key_Classics_Pack/001.tgz`, `002.tgz`), stream only the first `512–2048` bytes via Python's `gzip.open(..., "rb")` to parse `USTAR`, GNU `././@LongLink`, and `PAX` headers. Record inner filenames and passwords into `CONTENTS_AND_PASSWORD.md` inside the pack folder (automatically read by `server/scanner.py`).
+   - **Multi-Game Archive Recommendation (v1.2 Selective Extraction vs. Splitting)**: When encountering multi-game mega-archives (e.g., `Key_Classics_Pack.zip` / `.7z` / `.rar`), prefer GalVault v1.2's **Sub-Item Explorer & Selective Extraction** (`GET /api/items/<id>/subitems` + `POST /api/install` with `sub_path`) to pull a single title on demand without unpacking tens of gigabytes locally. Only propose physically splitting a mega-archive into standalone pure-ASCII archives in Phase 1 when the user wants every title indexed as an independent Poster Wall card (and always verify each split archive with `7z t` / `bz t` before removing the original).
 4. **Harvest Passwords & Check Encryption Flags**
    - Extract password hints from filenames, parent folders, and companion `.txt` / `.md` notes.
    - Check actual encryption flags via `7z l -slt <archive>`, `bz l <archive>`, or ZIP bit-0 flags; highlight any encrypted archive missing a known password in the Phase 1 report.
@@ -316,7 +324,7 @@ Present the proposed structure and **STOP for explicit user approval** before an
   - `<LOCAL_ROOT>/_Tools/` (extractors, locale wrappers, GalVault agent)
 - **NAS Layout (`\\<YOUR_NAS_HOST>\games` or `/mnt/tank/games`)**:
   - `00_Index/GAME_INDEX.md`
-  - `00_Manager/` (`server/`, `app_data/`, `covers/`)
+  - `00_Manager/` (`server/`, `app_data/`, `covers/`, `saves/`)
   - `01_Mega_Collections/<Pack_Name>/` (e.g., `Key_Classics_Pack/001.tgz` + `CONTENTS_AND_PASSWORD.md`)
   - `02_Series/<Series_Name>/` (e.g., `Science_Adventure/Steins_Gate.7z`)
   - `03_Single_Games/` (e.g., `CLANNAD_Full_Voice.7z`, `Fate_Stay_Night_PWexample_pw_123.rar`)
@@ -363,13 +371,18 @@ Launch-test every local game **one by one (never concurrently)** to prevent Dire
 1. **Deploy the NAS Server (`server/`)**
    - Copy `server/` to `<NAS_ROOT>/00_Manager/server/`, adjust the volume mounts in `docker-compose.yml`, and deploy via TrueNAS SCALE / Community Edition (**Apps → Install via YAML**) or `docker compose up -d`.
    - If the NAS cannot reach Docker Hub, build an offline context on an internet-connected machine via `python scripts/build_offline_image.py --out ./image_build` (optionally `--proxy http://127.0.0.1:8080`), copy `image_build/` to `00_Manager/image_build/`, and enable the `build:` block in `docker-compose.yml`.
-2. **Configure the Windows Agent (`agent/`) & Startup Relay Bridge**
-   - Copy `agent/config.example.json` to `agent/config.json` and fill in `local_root`, `nas_smb_root`, `server_url`, extractor paths, and `le_proc_path`.
+2. **Configure the Windows Agent (`agent/`), System Tray & Startup Relay Bridge**
+   - Copy `agent/config.example.json` to `agent/config.json` and fill in `local_root`, `nas_smb_root`, `server_url`, extractor paths, `le_proc_path`, optional `enable_tray: true` (zero-dependency `ctypes` Win32 system tray icon), and optional `agent_token` (matching `GAL_AGENT_TOKEN` when PIN lock is enabled).
    - Add a shortcut to `agent/start_agent_silent.vbs` in Windows Startup (`shell:startup`, i.e., `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`) so the PNA-proof Outbound Long-Poll Relay Bridge connects automatically on boot.
-3. **Seed Metadata, Sync & Enrich Poster Wall**
+3. **Seed Metadata, Sync, Enrich Poster Wall & Use v1.2 Operations**
    - Populate `<GAL_ROOT>/00_Index/GAME_INDEX.md` and `<APP_DATA_DIR>/library_seeds.json`.
    - Run `POST /api/scan` (NAS archive + `.tgz` header index), `POST http://127.0.0.1:18765/api/sync` (Windows local inventory), and `POST /api/scrape/batch` (VNDB v2 + Bangumi v0 scraping into `00_Manager/covers/<id>.jpg`).
    - Resolve remaining titles via `GET /api/scrape/candidates?q=<keyword>`, `POST /api/items/<id>/apply_candidate`, and `PATCH /api/items/<id>`.
+   - **v1.2 Post-Deployment Capabilities**:
+     - **Bidirectional Cold Archiving (`Local ⇄ NAS`)**: Archive completed local games back to NAS via `POST /api/archive_to_nas` (pre-archive save backup + hybrid UTF-8 ZIP + atomic upload + 3-stage CRC verification before optional local deletion, preserving all metadata and playtime).
+     - **Auto Playtime & Cloud Save Backup/Restore**: Games launched via GalVault automatically track playtime via Win32 `CreateToolhelp32Snapshot` and auto-backup deduplicated saves to `00_Manager/saves/` on exit, with one-click rollback-protected restore.
+     - **VNDB Duplicate & Space Advisor**: Run `GET /api/duplicates` (or click `空间查重` in the header) for a strictly read-only report of dual-end copies, same-VNDB multi-version clusters, and pack overlaps.
+     - **Optional PBKDF2 Access PIN Lock**: Enable PIN protection via the header `访问锁` button or `GAL_PIN` env var.
 4. **Final Verification**
    - Confirm physical paths are 100% ASCII, all local games pass Phase 3 launch checks, all archive passwords are recorded, and localized titles/covers appear cleanly in Poster Wall view.
    - Before committing any fork changes, run `python scripts/verify_no_pii.py --root .` and verify `0 findings`.

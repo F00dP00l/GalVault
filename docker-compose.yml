@@ -22,8 +22,12 @@ services:
       - GAL_ROOT=/data/library
       - GAL_APP_DATA=/app_data
       - GAL_COVERS_DIR=/data/library/00_Manager/covers
+      - GAL_SAVES_DIR=/data/library/00_Manager/saves
       - GAL_PORT=8899
       - AUTO_SCAN_ON_BOOT=0
+      # Optional Access PIN Lock & Agent Token (v1.2):
+      # - GAL_PIN=your_access_pin
+      # - GAL_AGENT_TOKEN=your_shared_agent_token
       # Optional proxy for VNDB / Bangumi metadata & cover scraping:
       # - HTTP_PROXY=http://<YOUR_PROXY_HOST>:<PORT>
       # - HTTPS_PROXY=http://<YOUR_PROXY_HOST>:<PORT>

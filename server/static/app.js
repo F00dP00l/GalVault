@@ -9,6 +9,7 @@
     AGENT_URL: "galvault_agent_url",
     SFW_BLUR: "galvault_sfw_blur",
     VIEW_MODE: "galvault_view_mode",
+    AUTH_TOKEN: "galvault_auth_token",
   };
 
   const DEFAULT_AGENT_URL = "http://127.0.0.1:18765";
@@ -68,6 +69,19 @@
     },
     activeModalItem: null,
     modalPeekCover: false,
+    modalArchiveExpanded: false,
+    modalSavesCache: new Map(), // item.id -> { ts, saves }
+    auth: {
+      pin_enabled: false,
+      authenticated: true,
+      token: localStorage.getItem(STORAGE_KEYS.AUTH_TOKEN) || "",
+    },
+    dedup: {
+      loading: false,
+      data: null,
+      activeTab: "clusters",
+    },
+    dataLoadedOnce: false,
     coverBust: new Map(), // item.id -> timestamp
     knownRunningTaskIds: new Set(),
     dismissedTaskIds: new Set(),
@@ -86,14 +100,14 @@
       "brandHome",
       "statTotal", "statLocal", "statNas", "statTgz", "statScraped",
       "searchInput", "searchClearBtn", "searchKbd",
-      "sfwToggleBtn",
+      "sfwToggleBtn", "lockBtn", "lockBtnText",
       "viewGridBtn", "viewTableBtn",
       "agentPillBtn", "agentDot", "agentPillText",
       "agentPopover", "agentPopoverDot", "agentPopoverState", "agentPopoverVer",
       "agentLocalRoot", "agentNasRoot", "agentFreeGb",
       "agentUrlInput", "agentSaveBtn", "agentSyncBtn",
       "agentRefreshTasksBtn", "agentPopoverTasks",
-      "scanNasBtn", "batchScrapeToggleBtn",
+      "scanNasBtn", "dedupBtn", "batchScrapeToggleBtn",
       "batchScrapeBar", "batchScrapeConfig", "batchOnlyUnscraped", "batchIncludeTgz",
       "batchStartBtn", "batchCloseBtn", "batchScrapeProgress",
       "batchStatusText", "batchCounters", "batchProgressFill", "batchStopBtn",
@@ -102,6 +116,9 @@
       "posterGrid", "tableWrap", "tableBody",
       "emptyState", "emptyTitle", "emptyDesc", "emptyResetBtn",
       "detailModalBackdrop", "detailModalDialog", "modalCloseBtn", "modalBody",
+      "dedupModalBackdrop", "dedupModalDialog", "dedupModalCloseBtn", "dedupModalBody",
+      "lockModalBackdrop", "lockModalDialog", "lockModalCloseBtn", "lockModalBody",
+      "lockScreenOverlay", "lockUnlockForm", "lockPinInput", "lockErrorMsg", "lockUnlockBtn",
       "tasksDock", "tasksDockSpinner", "tasksDockCloseBtn", "tasksDockList",
       "toastStack",
     ];
@@ -265,6 +282,77 @@
     return /^[A-Za-z0-9_.-]+$/.test(name);
   }
 
+  function isValidZipFilename(name) {
+    if (!name || name.startsWith(".") || name.includes("..")) return false;
+    return /^[A-Za-z0-9_.-]+\.zip$/i.test(name);
+  }
+
+  function formatPlaytime(minutes) {
+    const m = Number(minutes);
+    if (!Number.isFinite(m) || m <= 0) return "";
+    if (m < 60) return `${Math.round(m)}m`;
+    return `${(m / 60).toFixed(1)}h`;
+  }
+
+  function formatTimestamp(ts) {
+    if (!ts) return "";
+    let d;
+    if (typeof ts === "number" || /^\d+(\.\d+)?$/.test(String(ts))) {
+      const num = Number(ts);
+      if (!Number.isFinite(num) || num <= 0) return "";
+      d = new Date(num > 1e12 ? num : num * 1000);
+    } else {
+      d = new Date(ts);
+    }
+    if (Number.isNaN(d.getTime())) return String(ts);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function parseArchiveSubitems(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === "string" && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      } catch (_) {
+        return [];
+      }
+    }
+    return [];
+  }
+
+  function hasArchiveExtension(path) {
+    return /\.(rar|zip|7z|tgz|tar\.gz|tar|iso)$/i.test(String(path || "").trim());
+  }
+
+  function syncBodyModalOpen() {
+    const anyModalOpen =
+      (dom.detailModalBackdrop && !dom.detailModalBackdrop.classList.contains("hidden")) ||
+      (dom.dedupModalBackdrop && !dom.dedupModalBackdrop.classList.contains("hidden")) ||
+      (dom.lockModalBackdrop && !dom.lockModalBackdrop.classList.contains("hidden"));
+    document.body.classList.toggle("modal-open", anyModalOpen);
+  }
+
+  function getAuthToken() {
+    return state.auth.token || localStorage.getItem(STORAGE_KEYS.AUTH_TOKEN) || "";
+  }
+
+  function setAuthToken(token) {
+    const clean = String(token || "").trim();
+    state.auth.token = clean;
+    if (clean) {
+      localStorage.setItem(STORAGE_KEYS.AUTH_TOKEN, clean);
+    } else {
+      localStorage.removeItem(STORAGE_KEYS.AUTH_TOKEN);
+    }
+  }
+
+  function getAuthHeaders() {
+    const token = getAuthToken();
+    return token ? { "X-GalVault-Token": token } : {};
+  }
+
   function isUnscraped(item) {
     return !item.cover_url && !item.vndb_id && !item.bgm_id;
   }
@@ -316,9 +404,11 @@
 
   async function apiJson(url, options = {}) {
     const resp = await fetch(url, {
+      credentials: "same-origin",
       ...options,
       headers: {
         "Content-Type": "application/json",
+        ...getAuthHeaders(),
         ...(options.headers || {}),
       },
     });
@@ -328,23 +418,38 @@
     } catch (_) {
       data = null;
     }
+    if (resp.status === 401 && data && data.auth_required) {
+      setAuthToken("");
+      state.auth.pin_enabled = true;
+      state.auth.authenticated = false;
+      renderLockBtn();
+      showLockOverlay();
+      const authErr = new Error(data.error || "需要输入访问口令解锁");
+      authErr.httpStatus = 401;
+      authErr.authRequired = true;
+      throw authErr;
+    }
     if (!resp.ok) {
       const msg = (data && (data.error || data.detail || data.message)) || `HTTP ${resp.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.httpStatus = resp.status;
+      throw err;
     }
     return data;
   }
 
   async function agentJson(path, options = {}, timeoutMs = 6000) {
-    const fetchWithTimeout = async (url, ms) => {
+    const fetchWithTimeout = async (url, ms, isRelay = false) => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), ms);
       try {
         const resp = await fetch(url, {
+          ...(isRelay ? { credentials: "same-origin" } : {}),
           ...options,
           signal: controller.signal,
           headers: {
             ...(options.body ? { "Content-Type": "application/json" } : {}),
+            ...(isRelay ? getAuthHeaders() : {}),
             ...(options.headers || {}),
           },
         });
@@ -353,6 +458,17 @@
           data = await resp.json();
         } catch (_) {
           data = null;
+        }
+        if (isRelay && resp.status === 401 && data && data.auth_required) {
+          setAuthToken("");
+          state.auth.pin_enabled = true;
+          state.auth.authenticated = false;
+          renderLockBtn();
+          showLockOverlay();
+          const authErr = new Error(data.error || "需要输入访问口令解锁");
+          authErr.httpStatus = 401;
+          authErr.authRequired = true;
+          throw authErr;
         }
         if (!resp.ok) {
           const err = new Error((data && (data.error || data.detail || data.message)) || `Agent HTTP ${resp.status}`);
@@ -372,12 +488,12 @@
     const isLocalPage = window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
     if (isLocalPage || window.isSecureContext) {
       try {
-        return await fetchWithTimeout(`${state.agentUrl}${path}`, timeoutMs);
+        return await fetchWithTimeout(`${state.agentUrl}${path}`, timeoutMs, false);
       } catch (directErr) {
         if (directErr && directErr.httpStatus) throw directErr;
       }
     }
-    return await fetchWithTimeout(`/api/agent_relay${path}`, Math.max(timeoutMs, 15000));
+    return await fetchWithTimeout(`/api/agent_relay${path}`, Math.max(timeoutMs, 15000), true);
   }
 
   /* ========================================================================
@@ -493,8 +609,10 @@
     } catch (err) {
       if (seq !== state.fetchSeq) return;
       state.loading = false;
-      showToast(`加载作品列表失败：${err.message}`, "error");
-      dom.resultCount.textContent = "加载失败";
+      if (!err || !err.authRequired) {
+        showToast(`加载作品列表失败：${err.message}`, "error");
+        dom.resultCount.textContent = "加载失败";
+      }
     }
   }
 
@@ -636,6 +754,8 @@
         : "";
       const isFav = Number(item.favorite) === 1;
       const playStatus = item.play_status || "unplayed";
+      const playtimeStr = formatPlaytime(item.play_time_minutes);
+      const saveCount = Number(item.save_backup_count) || 0;
 
       card.innerHTML = `
         <div class="poster-media">
@@ -663,9 +783,13 @@
           <div class="poster-subtitle" title="${escapeHtml(secondary || item.romaji_key || "")}">${escapeHtml(secondary || "\u00a0")}</div>
           <div class="poster-meta">
             <span class="poster-dev" title="${escapeHtml(devStr)}">${escapeHtml(devStr)}</span>
-            <span class="poster-size">
-              ${playStatus !== "unplayed" ? `<span class="status-chip status-${escapeHtml(playStatus)}">${escapeHtml(STATUS_LABELS[playStatus] || "")}</span> ` : ""}
-              ${escapeHtml(sizeStr)}
+            <span class="poster-meta-right">
+              ${playtimeStr ? `<span class="meta-playtime" title="累计游玩时长">⏱ ${escapeHtml(playtimeStr)}</span>` : ""}
+              ${saveCount > 0 ? `<span class="meta-save-dot" title="NAS 已备份 ${saveCount} 份存档">💾</span>` : ""}
+              <span class="poster-size">
+                ${playStatus !== "unplayed" ? `<span class="status-chip status-${escapeHtml(playStatus)}">${escapeHtml(STATUS_LABELS[playStatus] || "")}</span> ` : ""}
+                ${escapeHtml(sizeStr)}
+              </span>
             </span>
           </div>
         </div>
@@ -711,6 +835,8 @@
       const exes = parseExes(item.local_exes);
       const tgzBadge = extractTgzBadge(item);
       const packName = (item.parent_pack || "").replace(/_/g, " ");
+      const playtimeStr = formatPlaytime(item.play_time_minutes);
+      const saveCount = Number(item.save_backup_count) || 0;
 
       tr.innerHTML = `
         <td>
@@ -735,7 +861,11 @@
           ${rating > 0 ? `<span class="badge badge-rating">★ ${rating.toFixed(1)}</span>` : `<span style="color:var(--text-muted)">--</span>`}
         </td>
         <td>
-          <span class="status-chip status-${escapeHtml(playStatus)}">${escapeHtml(STATUS_LABELS[playStatus] || "未玩")}</span>
+          <div class="table-status-cell">
+            <span class="status-chip status-${escapeHtml(playStatus)}">${escapeHtml(STATUS_LABELS[playStatus] || "未玩")}</span>
+            ${playtimeStr ? `<span class="meta-playtime" title="累计游玩时长">⏱ ${escapeHtml(playtimeStr)}</span>` : ""}
+            ${saveCount > 0 ? `<span class="meta-save-dot" title="NAS 已备份 ${saveCount} 份存档">💾</span>` : ""}
+          </div>
         </td>
         <td>
           <div class="table-actions-cell">
@@ -815,8 +945,9 @@
   async function openDetailModal(id) {
     const localItem = state.items.find((x) => x.id === id);
     state.modalPeekCover = false;
+    state.modalArchiveExpanded = false;
     dom.detailModalBackdrop.classList.remove("hidden");
-    document.body.classList.add("modal-open");
+    syncBodyModalOpen();
 
     if (localItem) {
       state.activeModalItem = localItem;
@@ -836,7 +967,9 @@
       }
     } catch (err) {
       if (!localItem) {
-        showToast(`获取详情失败：${err.message}`, "error");
+        if (!err || !err.authRequired) {
+          showToast(`获取详情失败：${err.message}`, "error");
+        }
         closeDetailModal();
       }
     }
@@ -844,16 +977,46 @@
 
   function closeDetailModal() {
     dom.detailModalBackdrop.classList.add("hidden");
-    document.body.classList.remove("modal-open");
     state.activeModalItem = null;
     state.modalPeekCover = false;
+    state.modalArchiveExpanded = false;
+    syncBodyModalOpen();
   }
 
   function findActiveTaskForItem(item) {
+    if (!item || !Array.isArray(state.agent.tasks)) return null;
+    const isTaskActive = (t) => t.status === "running" || t.status === "queued";
+    return state.agent.tasks.find((t) => {
+      if (!isTaskActive(t)) return false;
+      if (t.task_type === "archive") {
+        if (item.local_rel_path && (t.local_rel_path === item.local_rel_path || t.target_folder === item.local_rel_path)) {
+          return true;
+        }
+        if (t.item_id !== undefined && Number(t.item_id) === Number(item.id)) return true;
+        return false;
+      }
+      return Boolean(item.nas_rel_path && t.nas_rel_path === item.nas_rel_path);
+    }) || null;
+  }
+
+  function findActiveInstallTaskForItem(item) {
     if (!item || !item.nas_rel_path || !Array.isArray(state.agent.tasks)) return null;
     return state.agent.tasks.find(
-      (t) => t.nas_rel_path === item.nas_rel_path && t.status === "running"
+      (t) => t.task_type !== "archive" && (t.status === "running" || t.status === "queued") && t.nas_rel_path === item.nas_rel_path
     ) || null;
+  }
+
+  function findActiveArchiveTaskForItem(item) {
+    if (!item || !Array.isArray(state.agent.tasks)) return null;
+    return state.agent.tasks.find((t) => {
+      if (t.task_type !== "archive") return false;
+      if (t.status !== "running" && t.status !== "queued") return false;
+      if (item.local_rel_path && (t.local_rel_path === item.local_rel_path || t.target_folder === item.local_rel_path)) {
+        return true;
+      }
+      if (t.item_id !== undefined && Number(t.item_id) === Number(item.id)) return true;
+      return false;
+    }) || null;
   }
 
   function renderDetailModal(item) {
@@ -881,13 +1044,29 @@
       ? (nasBase ? `${nasBase}\\${item.nas_rel_path.replace(/\//g, "\\")}` : item.nas_rel_path)
       : "";
     const defaultFolder = suggestAsciiFolder(item);
-    const activeTask = findActiveTaskForItem(item);
+    const activeInstallTask = findActiveInstallTaskForItem(item);
+    const activeArchiveTask = findActiveArchiveTaskForItem(item);
     const localSizeStr = formatSize(item.local_size_gb);
     const nasSizeStr = formatSize(item.nas_size_gb);
     const sizeSummary = [
       localSizeStr ? `本机 ${localSizeStr}` : "",
       nasSizeStr ? `NAS ${nasSizeStr}` : "",
     ].filter(Boolean).join(" / ") || "未知";
+    const playtimeStr = formatPlaytime(item.play_time_minutes);
+    const lastPlayedStr = Number(item.last_played_at) > 0 ? formatTimestamp(item.last_played_at) : "";
+    const saveCount = Number(item.save_backup_count) || 0;
+    const defaultArchiveCategory = item.parent_pack ? "02_Series" : "03_Single_Games";
+    const defaultSeriesName = suggestAsciiFolder({ romaji_key: item.parent_pack || item.romaji_key, id: item.id });
+    const defaultArchiveZip = `${defaultFolder}.zip`;
+    const subitems = parseArchiveSubitems(item.archive_subitems);
+    const isLocalArchivePackCandidate =
+      isLocal && !hasNas && exes.length === 0 && item.item_type !== "tool";
+    const showCollectionPanel =
+      item.item_type === "collection" || subitems.length > 0 || isLocalArchivePackCandidate;
+    const isTgzFolderCollection =
+      item.item_type === "collection" && hasNas && !hasArchiveExtension(item.nas_rel_path);
+    const showSubitemExplorer =
+      !isTgzFolderCollection || subitems.length > 0 || isLocalArchivePackCandidate;
     const searchSeed = isPosterMode
       ? (item.title_jp || item.title_cn || item.romaji_key || "").trim()
       : (item.title_jp || item.romaji_key || "").trim();
@@ -953,6 +1132,15 @@
             <div class="meta-box">
               <div class="meta-box-label">存储体积</div>
               <div class="meta-box-value" title="${escapeHtml(sizeSummary)}">${escapeHtml(sizeSummary)}</div>
+            </div>
+            <div class="meta-box">
+              <div class="meta-box-label">累计游玩时长</div>
+              <div class="meta-box-value">${escapeHtml(playtimeStr || "尚未记录")}</div>
+              ${lastPlayedStr ? `<div class="meta-box-sub" title="最近游玩：${escapeHtml(lastPlayedStr)}">最近游玩：${escapeHtml(lastPlayedStr)}</div>` : ""}
+            </div>
+            <div class="meta-box">
+              <div class="meta-box-label">云端存档</div>
+              <div class="meta-box-value">${saveCount} 份快照</div>
             </div>
           </div>
 
@@ -1078,31 +1266,93 @@
             <button type="button" class="btn btn-glass" id="modalOpenDirBtn" ${!state.agent.online ? "disabled" : ""}>
               📂 打开本地文件夹
             </button>
+            <button type="button" class="btn btn-glass" id="modalToggleArchiveBtn">
+              📦 压缩归档至 NAS
+            </button>
+          </div>
+
+          <!-- Collapsible Cold Archive Panel (Local -> NAS) -->
+          <div class="archive-panel ${state.modalArchiveExpanded || activeArchiveTask ? "" : "hidden"}" id="modalArchivePanel">
+            <div class="archive-panel-head">
+              <strong style="font-size:13px;color:#e9d5ff;">📦 压缩归档至 NAS（释放本机空间）</strong>
+              <span style="font-size:11.5px;color:var(--text-secondary);font-family:var(--font-mono);">
+                源目录：${escapeHtml(item.local_rel_path || "")}${localSizeStr ? ` · ${escapeHtml(localSizeStr)}` : ""}
+              </span>
+            </div>
+            ${activeArchiveTask ? `
+              <div class="task-card">
+                <div class="task-card-top">
+                  <span class="task-folder"><span class="task-type-pill task-type-archive">归档</span>${escapeHtml(activeArchiveTask.target_folder || activeArchiveTask.local_rel_path || item.local_rel_path)}</span>
+                  <span style="color:#d8b4fe;font-variant-numeric:tabular-nums;">${Math.round(Number(activeArchiveTask.progress) || 0)}%</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill" style="width:${Math.min(100, Math.max(4, Number(activeArchiveTask.progress) || 0))}%"></div>
+                </div>
+                <div class="task-msg">${escapeHtml([activeArchiveTask.stage, activeArchiveTask.message].filter(Boolean).join(" · ") || "正在压缩归档...")}</div>
+              </div>
+            ` : `
+              <div class="archive-form-grid">
+                <div class="form-field">
+                  <label for="archiveCategorySelect">目标 NAS 分类目录</label>
+                  <select id="archiveCategorySelect" class="form-input">
+                    <option value="03_Single_Games" ${defaultArchiveCategory === "03_Single_Games" ? "selected" : ""}>03_Single_Games · 单作归档</option>
+                    <option value="02_Series" ${defaultArchiveCategory === "02_Series" ? "selected" : ""}>02_Series · 系列归档</option>
+                    <option value="01_Mega_Collections" ${defaultArchiveCategory === "01_Mega_Collections" ? "selected" : ""}>01_Mega_Collections · 多作大合集</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="archiveNameInput">目标归档文件名（纯英文 .zip）</label>
+                  <input type="text" id="archiveNameInput" class="form-input mono" value="${escapeHtml(defaultArchiveZip)}" placeholder="Example_Game.zip" />
+                  <span class="form-hint valid" id="archiveNameHint">✓ 合法纯 ASCII .zip 文件名</span>
+                </div>
+                <div class="form-field ${defaultArchiveCategory === "02_Series" ? "" : "hidden"}" id="archiveSeriesWrap" style="grid-column:1/-1;">
+                  <label for="archiveSeriesInput">系列目录名（位于 02_Series/ 下）</label>
+                  <input type="text" id="archiveSeriesInput" class="form-input mono" value="${escapeHtml(defaultSeriesName)}" placeholder="仅限英文/数字/下划线/点" />
+                  <span class="form-hint valid" id="archiveSeriesHint">✓ 合法纯 ASCII 系列目录名</span>
+                </div>
+              </div>
+              <div class="archive-checks">
+                <label class="check-label">
+                  <input type="checkbox" id="archiveBackupSavesCheck" checked />
+                  <span>归档前自动备份游戏存档至 NAS</span>
+                </label>
+                <label class="check-label">
+                  <input type="checkbox" id="archiveDeleteLocalCheck" checked />
+                  <span>校验完整性 (bz t) 通过后自动删除本机目录释放空间</span>
+                </label>
+              </div>
+              <div class="archive-footer">
+                <span class="form-hint">压缩并校验通过后将自动同步双端目录索引</span>
+                <button type="button" class="btn btn-sm btn-primary" id="modalArchiveSubmitBtn" ${!state.agent.online ? "disabled" : ""}>
+                  📦 开始压缩并归档至 NAS
+                </button>
+              </div>
+            `}
           </div>
         ` : ""}
 
         ${hasNas ? `
           <div class="install-panel">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-              <strong style="font-size:13px;color:#bae6fd;">⬇ 从 NAS 拉取并解压到本机游戏库</strong>
+              <strong style="font-size:13px;color:#bae6fd;">⬇ 从 NAS 拉取并解压到本机</strong>
               ${isLocal ? `<span style="font-size:11.5px;color:#6ee7b7;">本机已存在副本，仍可重新解压到新目录</span>` : ""}
             </div>
 
-            ${activeTask ? `
+            ${activeInstallTask ? `
               <div class="task-card">
                 <div class="task-card-top">
-                  <span class="task-folder">${escapeHtml(activeTask.target_folder)}</span>
-                  <span style="color:var(--accent-sky);font-variant-numeric:tabular-nums;">${Math.round(Number(activeTask.progress) || 0)}%</span>
+                  <span class="task-folder">${escapeHtml(activeInstallTask.target_folder)}</span>
+                  <span style="color:var(--accent-sky);font-variant-numeric:tabular-nums;">${Math.round(Number(activeInstallTask.progress) || 0)}%</span>
                 </div>
                 <div class="progress-track">
-                  <div class="progress-fill" style="width:${Math.min(100, Math.max(4, Number(activeTask.progress) || 0))}%"></div>
+                  <div class="progress-fill" style="width:${Math.min(100, Math.max(4, Number(activeInstallTask.progress) || 0))}%"></div>
                 </div>
-                <div class="task-msg">${escapeHtml(activeTask.stage || "")} ${escapeHtml(activeTask.message || "")}</div>
+                <div class="task-msg">${escapeHtml(activeInstallTask.stage || "")} ${escapeHtml(activeInstallTask.message || "")}</div>
               </div>
             ` : `
               <div class="install-form-grid">
                 <div class="form-field">
-                  <label for="installTargetInput">目标纯英文目录名（位于本机游戏库根目录下）</label>
+                  <label for="installTargetInput">目标纯英文目录名（${localBase ? `位于 ${escapeHtml(localBase)}\\ 下` : "位于本机游戏库目录下"}）</label>
                   <input type="text" id="installTargetInput" class="form-input mono" value="${escapeHtml(defaultFolder)}" placeholder="仅限英文/数字/下划线/点" />
                   <span class="form-hint valid" id="installTargetHint">✓ 合法纯 ASCII 路径，杜绝 Galgame 中文路径乱码与闪退</span>
                 </div>
@@ -1117,6 +1367,68 @@
             `}
           </div>
         ` : ""}
+      </div>
+
+      ${showCollectionPanel ? `
+      <!-- Section 2b: Multi-Game Collection Sub-Item Explorer & Selective Extract -->
+      <div class="modal-section" id="modalCollectionSection">
+        <div class="modal-section-title">
+          <span class="modal-section-title-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+            ${isTgzFolderCollection ? "🗂️ 社团合集子作品浏览" : "🗂️ 包内子作品透视与单部定向解压"}
+          </span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            ${isTgzFolderCollection ? `
+              <button type="button" class="btn btn-sm btn-primary" id="modalFilterPackBtn">
+                🔎 在海报墙筛选本合集全部子作品
+              </button>
+            ` : ""}
+            ${showSubitemExplorer ? `
+              <button type="button" class="btn btn-sm btn-glass" id="modalScanSubitemsBtn">
+                🔍 扫描包内子作品目录
+              </button>
+            ` : ""}
+          </div>
+        </div>
+        ${isTgzFolderCollection ? `
+          <div class="saves-note">此合集由多个独立 .tgz 归档组成，可直接点击上方按钮在海报墙筛选浏览并逐部刮削、单独拉取。</div>
+        ` : ""}
+        ${showSubitemExplorer ? `
+          <div id="modalSubitemsList" class="subitem-list">
+            ${subitems.length > 0 ? "" : `<div class="mini-empty">尚未缓存包内子作品目录，点击右上角「🔍 扫描包内子作品目录」即可透视并单部定向解压。</div>`}
+          </div>
+        ` : ""}
+      </div>
+      ` : ""}
+
+      <!-- Section 2c: Cloud Save Backup & 1-Click Restore (NAS) -->
+      <div class="modal-section" id="modalSavesSection">
+        <div class="modal-section-title">
+          <span class="modal-section-title-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+              <polyline points="17 21 17 13 7 13 7 21" />
+              <polyline points="7 3 7 8 15 8" />
+            </svg>
+            💾 云端存档备份与还原 (NAS)
+          </span>
+          <div class="saves-actions">
+            ${isLocal ? `
+              <button type="button" class="btn btn-xs btn-emerald" id="modalBackupSavesBtn" ${!state.agent.online ? "disabled" : ""}>
+                ⬆ 立即备份本机存档
+              </button>
+            ` : ""}
+            <button type="button" class="btn btn-xs btn-glass" id="modalRefreshSavesBtn">
+              🔄 刷新快照列表
+            </button>
+          </div>
+        </div>
+        <div class="saves-note">通过 GalVault 启动并退出游戏时将自动累计时长并增量同步存档。</div>
+        <div id="modalSavesList" class="saves-list">
+          <div class="mini-empty">${saveCount > 0 || isLocal ? "正在加载云端存档快照..." : "暂无云端存档快照，可点击「刷新快照列表」检查。"}</div>
+        </div>
       </div>
 
       <!-- Section 3: Metadata Scraping & Inline Editing -->
@@ -1296,9 +1608,12 @@
           await agentJson("/api/launch", {
             method: "POST",
             body: JSON.stringify({
+              item_id: item.id,
+              romaji_key: item.romaji_key,
               local_rel_path: item.local_rel_path,
               exe,
               use_le: Boolean(useLeCheck && useLeCheck.checked),
+              server_url: window.location.origin,
             }),
           });
           showToast(`已启动 ${exe}`, "success");
@@ -1327,21 +1642,228 @@
       });
     }
 
-    // Install from NAS -> Local game library
+    // Cold Archive (Local -> NAS) Toggle & Submit
+    const toggleArchiveBtn = document.getElementById("modalToggleArchiveBtn");
+    const archivePanel = document.getElementById("modalArchivePanel");
+    if (toggleArchiveBtn && archivePanel) {
+      toggleArchiveBtn.addEventListener("click", () => {
+        const willOpen = archivePanel.classList.contains("hidden");
+        state.modalArchiveExpanded = willOpen;
+        archivePanel.classList.toggle("hidden", !willOpen);
+      });
+    }
+
+    const archiveCatSelect = document.getElementById("archiveCategorySelect");
+    const archiveSeriesWrap = document.getElementById("archiveSeriesWrap");
+    const archiveSeriesInput = document.getElementById("archiveSeriesInput");
+    const archiveSeriesHint = document.getElementById("archiveSeriesHint");
+    const archiveNameInput = document.getElementById("archiveNameInput");
+    const archiveNameHint = document.getElementById("archiveNameHint");
+    const archiveSubmitBtn = document.getElementById("modalArchiveSubmitBtn");
+    if (archiveCatSelect && archiveNameInput && archiveSubmitBtn) {
+      const validateArchiveForm = () => {
+        const cat = archiveCatSelect.value;
+        const needSeries = cat === "02_Series";
+        if (archiveSeriesWrap) {
+          archiveSeriesWrap.classList.toggle("hidden", !needSeries);
+        }
+
+        const zipName = archiveNameInput.value.trim();
+        const zipValid = isValidZipFilename(zipName);
+        archiveNameInput.classList.toggle("invalid", !zipValid);
+        if (archiveNameHint) {
+          archiveNameHint.classList.toggle("valid", zipValid);
+          archiveNameHint.classList.toggle("invalid", !zipValid);
+          archiveNameHint.textContent = zipValid
+            ? `✓ 将归档为 ${zipName}`
+            : "✕ 仅允许纯 ASCII 字母/数字/下划线/点/连字符且以 .zip 结尾！";
+        }
+
+        let seriesValid = true;
+        if (needSeries && archiveSeriesInput) {
+          const sVal = archiveSeriesInput.value.trim();
+          seriesValid = isValidAsciiFolder(sVal);
+          archiveSeriesInput.classList.toggle("invalid", !seriesValid);
+          if (archiveSeriesHint) {
+            archiveSeriesHint.classList.toggle("valid", seriesValid);
+            archiveSeriesHint.classList.toggle("invalid", !seriesValid);
+            archiveSeriesHint.textContent = seriesValid
+              ? `✓ 归档路径：02_Series/${sVal}/${zipName}`
+              : "✕ 系列目录名仅允许纯 ASCII 字母/数字/下划线/连字符/点！";
+          }
+        }
+
+        const allValid = zipValid && seriesValid;
+        archiveSubmitBtn.disabled = !allValid || !state.agent.online;
+        return allValid;
+      };
+
+      validateArchiveForm();
+      archiveCatSelect.addEventListener("change", validateArchiveForm);
+      archiveNameInput.addEventListener("input", validateArchiveForm);
+      if (archiveSeriesInput) archiveSeriesInput.addEventListener("input", validateArchiveForm);
+
+      archiveSubmitBtn.addEventListener("click", async () => {
+        if (!validateArchiveForm()) return;
+        const category = archiveCatSelect.value;
+        const seriesName = category === "02_Series" && archiveSeriesInput ? archiveSeriesInput.value.trim() : "";
+        const archiveName = archiveNameInput.value.trim();
+        const backupSavesFirst = Boolean(document.getElementById("archiveBackupSavesCheck")?.checked);
+        const deleteLocal = Boolean(document.getElementById("archiveDeleteLocalCheck")?.checked);
+
+        if (deleteLocal) {
+          const ok = window.confirm(
+            `确定要将本机目录 ${((state.agent.local_root || "").replace(/[\\/]+$/, "") ? `${(state.agent.local_root || "").replace(/[\\/]+$/, "")}\\${item.local_rel_path}` : item.local_rel_path)} 压缩归档到 NAS (${category}${seriesName ? "/" + seriesName : ""}/${archiveName}) 吗？\n\n开启了“校验通过后删除本机目录”：仅当压缩包三重完整性校验完全通过后才会删除本机副本。`
+          );
+          if (!ok) return;
+        }
+
+        archiveSubmitBtn.disabled = true;
+        archiveSubmitBtn.textContent = "提交归档任务中...";
+        try {
+          const res = await agentJson("/api/archive_to_nas", {
+            method: "POST",
+            body: JSON.stringify({
+              item_id: item.id,
+              romaji_key: item.romaji_key,
+              local_rel_path: item.local_rel_path,
+              category,
+              series_name: seriesName,
+              archive_name: archiveName,
+              delete_local: deleteLocal,
+              backup_saves_first: backupSavesFirst,
+              server_url: window.location.origin,
+            }),
+          }, 20000);
+          if (res && res.task_id) {
+            state.knownRunningTaskIds.add(res.task_id);
+          }
+          showToast(`已提交归档任务：${archiveName}`, "success");
+          await pollAgentTasks();
+          if (state.activeModalItem && state.activeModalItem.id === item.id) {
+            renderDetailModal(state.activeModalItem);
+          }
+        } catch (err) {
+          showToast(`提交压缩归档失败：${err.message}`, "error");
+          archiveSubmitBtn.disabled = !state.agent.online;
+          archiveSubmitBtn.textContent = "📦 开始压缩并归档至 NAS";
+        }
+      });
+    }
+
+    // Collection Pack Filter & Sub-Item Explorer
+    const filterPackBtn = document.getElementById("modalFilterPackBtn");
+    if (filterPackBtn) {
+      filterPackBtn.addEventListener("click", () => {
+        state.filters.parent_pack = item.romaji_key;
+        syncFilterButtonsUi();
+        closeDetailModal();
+        loadItems();
+      });
+    }
+
+    const subitemsContainer = document.getElementById("modalSubitemsList");
+    const scanSubitemsBtn = document.getElementById("modalScanSubitemsBtn");
+    const cachedSubitems = parseArchiveSubitems(item.archive_subitems);
+    if (subitemsContainer && cachedSubitems.length > 0) {
+      renderSubitemsList(item, cachedSubitems, subitemsContainer);
+    }
+    if (scanSubitemsBtn && subitemsContainer) {
+      scanSubitemsBtn.addEventListener("click", async () => {
+        scanSubitemsBtn.disabled = true;
+        const origText = scanSubitemsBtn.textContent;
+        scanSubitemsBtn.textContent = "⏳ 扫描中...";
+        subitemsContainer.innerHTML = `<div style="display:flex;align-items:center;gap:8px;color:var(--text-secondary);padding:10px 4px;"><span class="spinner-xs"></span>正在解析压缩包内子作品结构...</div>`;
+        try {
+          const data = await apiJson(`/api/items/${item.id}/subitems?refresh=1`);
+          const list = Array.isArray(data && data.subitems)
+            ? data.subitems
+            : (Array.isArray(data && data.archive_subitems) ? data.archive_subitems : []);
+          const updatedItem = (data && data.item) ? data.item : { ...item, archive_subitems: list };
+          syncItemInState(updatedItem);
+          renderSubitemsList(updatedItem, list, subitemsContainer);
+          showToast(list.length > 0 ? `共发现 ${list.length} 个子作品` : "未检测到独立子作品目录", list.length > 0 ? "success" : "info");
+        } catch (err) {
+          if (!err || !err.authRequired) {
+            subitemsContainer.innerHTML = `<div style="color:#fca5a5;font-size:12.5px;padding:8px 4px;">扫描失败：${escapeHtml(err.message)}</div>`;
+            showToast(`扫描子作品失败：${err.message}`, "error");
+          }
+        } finally {
+          scanSubitemsBtn.disabled = false;
+          scanSubitemsBtn.textContent = origText;
+        }
+      });
+    }
+
+    // Cloud Save Backup & Restore
+    const savesListEl = document.getElementById("modalSavesList");
+    const refreshSavesBtn = document.getElementById("modalRefreshSavesBtn");
+    const backupSavesBtn = document.getElementById("modalBackupSavesBtn");
+    const isLocalItem = item.location === "local" || item.location === "both";
+    const saveCount = Number(item.save_backup_count) || 0;
+
+    if (savesListEl && (saveCount > 0 || isLocalItem)) {
+      loadItemSaves(item, savesListEl, false, false);
+    }
+    if (refreshSavesBtn && savesListEl) {
+      refreshSavesBtn.addEventListener("click", () => loadItemSaves(item, savesListEl, true, true));
+    }
+    if (backupSavesBtn && savesListEl) {
+      backupSavesBtn.addEventListener("click", async () => {
+        if (!state.agent.online) {
+          showToast("本机助手未连接，无法备份存档", "warning");
+          return;
+        }
+        backupSavesBtn.disabled = true;
+        const origText = backupSavesBtn.textContent;
+        backupSavesBtn.textContent = "⏳ 正在备份...";
+        try {
+          const res = await agentJson("/api/saves/backup", {
+            method: "POST",
+            body: JSON.stringify({
+              item_id: item.id,
+              romaji_key: item.romaji_key,
+              local_rel_path: item.local_rel_path,
+              server_url: window.location.origin,
+            }),
+          }, 30000);
+          showToast((res && res.message) || "本机存档已成功备份至 NAS！", "success");
+          state.modalSavesCache.delete(item.id);
+          await loadItemSaves(item, savesListEl, false, true);
+          try {
+            const fresh = await apiJson(`/api/items/${item.id}`);
+            if (fresh && fresh.id === item.id) {
+              syncItemInState(fresh);
+              renderItems();
+              if (state.activeModalItem && state.activeModalItem.id === item.id) {
+                renderDetailModal(fresh);
+              }
+            }
+          } catch (_) {
+            // Keep existing modal state on refresh failure
+          }
+        } catch (err) {
+          showToast(`备份存档失败：${err.message}`, "error");
+        } finally {
+          backupSavesBtn.disabled = !state.agent.online;
+          backupSavesBtn.textContent = origText;
+        }
+      });
+    }
+
+    // Install from NAS -> Local library
     const targetInput = document.getElementById("installTargetInput");
     const targetHint = document.getElementById("installTargetHint");
     const installBtn = document.getElementById("modalInstallBtn");
     if (targetInput && targetHint && installBtn) {
-      const localBase = (state.agent.local_root || "").replace(/[\\/]+$/, "");
       const validateTarget = () => {
         const val = targetInput.value.trim();
         const valid = isValidAsciiFolder(val);
         targetInput.classList.toggle("invalid", !valid);
         targetHint.classList.toggle("valid", valid);
         targetHint.classList.toggle("invalid", !valid);
-        const targetPreview = localBase ? `${localBase}\\${val}` : val;
         targetHint.textContent = valid
-          ? `✓ 将解压至 ${targetPreview}（纯 ASCII 路径安全）`
+          ? `✓ 将解压至 ${((state.agent.local_root || "").replace(/[\\/]+$/, "") ? `${(state.agent.local_root || "").replace(/[\\/]+$/, "")}\\${val}` : val)}（纯 ASCII 路径安全）`
           : "✕ 仅允许英文字母、数字、下划线(_)、连字符(-)和点(.)，禁止中文与空格！";
         installBtn.disabled = !valid || !state.agent.online;
         return valid;
@@ -1374,7 +1896,8 @@
           if (res && res.task_id) {
             state.knownRunningTaskIds.add(res.task_id);
           }
-          showToast(`已开始拉取并解压至 ${targetFolder}`, "success");
+          const _lb = (state.agent.local_root || "").replace(/[\\/]+$/, "");
+          showToast(`已开始拉取并解压至 ${_lb ? `${_lb}\\${targetFolder}` : targetFolder}`, "success");
           await pollAgentTasks();
           if (state.activeModalItem && state.activeModalItem.id === item.id) {
             renderDetailModal(state.activeModalItem);
@@ -1573,6 +2096,795 @@
     });
   }
 
+  function renderSubitemsList(item, subitems, container) {
+    if (!Array.isArray(subitems) || subitems.length === 0) {
+      container.innerHTML = `<div class="mini-empty">未在归档中发现可独立拆分的子作品目录。</div>`;
+      return;
+    }
+    container.innerHTML = "";
+    subitems.forEach((sub, idx) => {
+      const name = String(sub.name || sub.sub_path || `SubItem_${idx + 1}`);
+      const subPath = String(sub.sub_path || name);
+      const sizeStr = Number(sub.size_gb) > 0 ? formatSize(sub.size_gb) : "";
+      const suggested = suggestAsciiFolder({ romaji_key: name, id: `${item.id}_${idx + 1}` });
+
+      const row = document.createElement("div");
+      row.className = "subitem-row";
+      row.innerHTML = `
+        <div class="subitem-meta">
+          <div class="subitem-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
+          <div class="subitem-sub">
+            ${sizeStr ? `<span>${escapeHtml(sizeStr)}</span>` : ""}
+            ${sub.is_inner_archive ? `<span class="badge badge-tgz">内层归档</span>` : ""}
+            ${subPath !== name ? `<span title="${escapeHtml(subPath)}">${escapeHtml(subPath)}</span>` : ""}
+          </div>
+        </div>
+        <input type="text" class="form-input mono subitem-target-input" value="${escapeHtml(suggested)}" placeholder="目标纯英文目录名" title="解压目标目录名（本机游戏库目录下，纯 ASCII）" />
+        <button type="button" class="btn btn-xs btn-sky subitem-extract-btn" ${!state.agent.online ? "disabled" : ""}>
+          ⬇ 仅解压此作
+        </button>
+      `;
+
+      const targetInput = row.querySelector(".subitem-target-input");
+      const extractBtn = row.querySelector(".subitem-extract-btn");
+
+      const validateRow = () => {
+        const val = targetInput.value.trim();
+        const valid = isValidAsciiFolder(val);
+        targetInput.classList.toggle("invalid", !valid);
+        extractBtn.disabled = !valid || !state.agent.online;
+        return valid;
+      };
+      validateRow();
+      targetInput.addEventListener("input", validateRow);
+
+      extractBtn.addEventListener("click", async () => {
+        if (!validateRow()) return;
+        const targetVal = targetInput.value.trim();
+        extractBtn.disabled = true;
+        const origText = extractBtn.textContent;
+        extractBtn.textContent = "提交中...";
+        try {
+          const hasNasPath = Boolean((item.nas_rel_path || "").trim());
+          const localRel = (item.local_rel_path || "").replace(/\/+$/, "");
+          const cleanSub = subPath.replace(/^\/+/, "");
+          const payload = {
+            nas_rel_path: hasNasPath ? item.nas_rel_path : "",
+            local_archive_rel_path: (!hasNasPath && localRel) ? `${localRel}/${cleanSub}` : "",
+            sub_path: hasNasPath ? subPath : "",
+            expected_size_gb: Number(sub.size_gb) || 0,
+            target_folder: targetVal,
+            password: item.password || "",
+            server_url: window.location.origin,
+          };
+          const res = await agentJson("/api/install", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          }, 20000);
+          if (res && res.task_id) {
+            state.knownRunningTaskIds.add(res.task_id);
+          }
+          const _lbSub = (state.agent.local_root || "").replace(/[\\/]+$/, "");
+          showToast(`已提交定向解压任务：${name} -> ${_lbSub ? `${_lbSub}\\${targetVal}` : targetVal}`, "success");
+          await pollAgentTasks();
+        } catch (err) {
+          showToast(`提交定向解压失败：${err.message}`, "error");
+        } finally {
+          extractBtn.disabled = !isValidAsciiFolder(targetInput.value.trim()) || !state.agent.online;
+          extractBtn.textContent = origText;
+        }
+      });
+
+      container.appendChild(row);
+    });
+  }
+
+  async function loadItemSaves(item, container, showFeedback = false, forceRefresh = false) {
+    if (!container) return;
+    const cached = state.modalSavesCache.get(item.id);
+    if (!forceRefresh && cached && (Date.now() - cached.ts) < 15000) {
+      renderItemSavesList(item, cached.saves, container);
+      return;
+    }
+    container.innerHTML = `<div style="display:flex;align-items:center;gap:8px;color:var(--text-secondary);padding:8px 2px;"><span class="spinner-xs"></span>正在加载云端存档快照...</div>`;
+    try {
+      const data = await apiJson(`/api/items/${item.id}/saves`);
+      if (!state.activeModalItem || state.activeModalItem.id !== item.id) return;
+      const saves = Array.isArray(data && data.saves)
+        ? data.saves
+        : (Array.isArray(data && data.backups) ? data.backups : []);
+      state.modalSavesCache.set(item.id, { ts: Date.now(), saves });
+      renderItemSavesList(item, saves, container);
+      if (showFeedback) {
+        showToast(`已刷新存档快照（共 ${saves.length} 份）`, "info", 2000);
+      }
+    } catch (err) {
+      if (!err || !err.authRequired) {
+        container.innerHTML = `<div style="color:#fca5a5;font-size:12px;padding:6px 2px;">加载云端存档失败：${escapeHtml(err.message)}</div>`;
+      }
+    }
+  }
+
+  function renderItemSavesList(item, saves, container) {
+    if (!Array.isArray(saves) || saves.length === 0) {
+      container.innerHTML = `<div class="mini-empty">NAS 上尚无该作品的云端存档快照。</div>`;
+      return;
+    }
+    const isLocal = item.location === "local" || item.location === "both";
+    container.innerHTML = "";
+    saves.forEach((bk) => {
+      const created = bk.created_iso || formatTimestamp(bk.created_at) || "";
+      const filename = bk.filename || bk.name || bk.nas_rel_path || "backup.zip";
+      const sizeKb = bk.size_kb !== undefined
+        ? `${Number(bk.size_kb).toFixed(1)} KB`
+        : (bk.size_bytes ? `${(Number(bk.size_bytes) / 1024).toFixed(1)} KB` : "");
+
+      const row = document.createElement("div");
+      row.className = "save-row";
+      row.innerHTML = `
+        <div class="save-row-info">
+          <span class="save-row-name" title="${escapeHtml(filename)}">${escapeHtml(filename)}</span>
+          <span class="save-row-meta">
+            ${created ? `<span>🕒 ${escapeHtml(created)}</span>` : ""}
+            ${sizeKb ? `<span>📦 ${escapeHtml(sizeKb)}</span>` : ""}
+          </span>
+        </div>
+        ${isLocal ? `
+          <button type="button" class="btn btn-xs btn-amber save-restore-btn" ${!state.agent.online ? "disabled" : ""}>
+            ⬇ 还原此存档
+          </button>
+        ` : ""}
+      `;
+
+      const restoreBtn = row.querySelector(".save-restore-btn");
+      if (restoreBtn) {
+        restoreBtn.addEventListener("click", async () => {
+          const ok = window.confirm(
+            `确定要将 NAS 存档快照「${filename}」还原到本机游戏目录吗？\n\n此操作将覆盖当前本机存档文件，建议还原前先点击“立即备份本机存档”。`
+          );
+          if (!ok) return;
+          restoreBtn.disabled = true;
+          const origText = restoreBtn.textContent;
+          restoreBtn.textContent = "还原中...";
+          try {
+            const res = await agentJson("/api/saves/restore", {
+              method: "POST",
+              body: JSON.stringify({
+                item_id: item.id,
+                romaji_key: item.romaji_key,
+                local_rel_path: item.local_rel_path,
+                nas_rel_path: bk.nas_rel_path,
+              }),
+            }, 30000);
+            showToast((res && res.message) || "云端存档已成功还原至本机！", "success");
+          } catch (err) {
+            showToast(`还原存档失败：${err.message}`, "error");
+          } finally {
+            restoreBtn.disabled = !state.agent.online;
+            restoreBtn.textContent = origText;
+          }
+        });
+      }
+
+      container.appendChild(row);
+    });
+  }
+
+  /* ========================================================================
+     Feature 4: Duplicate & Storage Space Optimization Advisor Modal
+     ======================================================================== */
+
+  async function openDedupModal() {
+    dom.dedupModalBackdrop.classList.remove("hidden");
+    syncBodyModalOpen();
+    state.dedup.loading = true;
+    dom.dedupModalBody.innerHTML = `
+      <div class="dedup-header">
+        <h2 id="dedupModalTitle">🧹 空间查重与存储优化顾问</h2>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:center;gap:10px;padding:48px 16px;color:var(--text-secondary);">
+        <span class="spinner-xs"></span>正在分析 VNDB 词条聚类、双端占用与合集重叠情况...
+      </div>
+    `;
+
+    try {
+      const data = await apiJson("/api/duplicates");
+      state.dedup.data = data || {};
+      state.dedup.loading = false;
+      const clusters = Array.isArray(data && data.vndb_clusters) ? data.vndb_clusters : [];
+      const bothItems = Array.isArray(data && data.both_items) ? data.both_items : [];
+      const overlaps = Array.isArray(data && data.pack_overlaps) ? data.pack_overlaps : [];
+      if (clusters.length > 0) {
+        state.dedup.activeTab = "clusters";
+      } else if (bothItems.length > 0) {
+        state.dedup.activeTab = "both";
+      } else if (overlaps.length > 0) {
+        state.dedup.activeTab = "overlaps";
+      } else {
+        state.dedup.activeTab = "clusters";
+      }
+      renderDedupModal();
+    } catch (err) {
+      state.dedup.loading = false;
+      if (err && err.authRequired) return;
+      dom.dedupModalBody.innerHTML = `
+        <div class="dedup-header">
+          <h2 id="dedupModalTitle">🧹 空间查重与存储优化顾问</h2>
+        </div>
+        <div class="dedup-empty" style="color:#fca5a5;">分析失败：${escapeHtml(err.message)}</div>
+      `;
+    }
+  }
+
+  function closeDedupModal() {
+    dom.dedupModalBackdrop.classList.add("hidden");
+    syncBodyModalOpen();
+  }
+
+  function getDedupItemTitle(it, isPosterMode) {
+    if (!it) return "未知作品";
+    return isPosterMode ? getPosterPrimaryTitle(it) : getRawIdentifier(it);
+  }
+
+  function renderDedupModal() {
+    const data = state.dedup.data || {};
+    const summary = data.summary || {};
+    const vndbClusters = Array.isArray(data.vndb_clusters) ? data.vndb_clusters : [];
+    const bothItems = Array.isArray(data.both_items) ? data.both_items : [];
+    const packOverlaps = Array.isArray(data.pack_overlaps) ? data.pack_overlaps : [];
+    const isPosterMode = state.viewMode === "grid";
+
+    const bothCount = summary.both_count !== undefined ? summary.both_count : bothItems.length;
+    const localReclaimGb = Number(summary.local_reclaimable_gb) || 0;
+    const clustersCount = summary.duplicate_clusters_count !== undefined ? summary.duplicate_clusters_count : vndbClusters.length;
+    const nasReclaimGb = Number(summary.nas_duplicate_reclaimable_gb) || 0;
+    const overlapsCount = summary.pack_overlaps_count !== undefined ? summary.pack_overlaps_count : packOverlaps.length;
+    const activeTab = state.dedup.activeTab || "clusters";
+
+    let tabContentHtml = "";
+    if (activeTab === "clusters") {
+      if (vndbClusters.length === 0) {
+        tabContentHtml = `<div class="dedup-empty">未发现跨合集或多版本重复词条，曲库非常整洁！</div>`;
+      } else {
+        tabContentHtml = vndbClusters.map((cluster) => {
+          const copies = Array.isArray(cluster.copies)
+            ? cluster.copies
+            : (Array.isArray(cluster.items) ? cluster.items : []);
+          const firstCopy = copies[0] || null;
+          const clusterHeading = firstCopy
+            ? getDedupItemTitle(firstCopy, isPosterMode)
+            : (isPosterMode ? (cluster.title_cn || cluster.title || cluster.vndb_id || "重复词条组") : (cluster.vndb_id || "重复词条组"));
+          const reclaimGb = Number(cluster.reclaimable_gb ?? cluster.redundant_gb ?? 0);
+          const reclaimText = reclaimGb > 0 ? `冗余约 ${formatSize(reclaimGb) || `${reclaimGb.toFixed(2)} GB`}` : "";
+
+          return `
+            <div class="dedup-cluster-card">
+              <div class="dedup-cluster-head">
+                <div class="dedup-cluster-title">
+                  ${cluster.vndb_id ? `<span class="ext-chip">VNDB · ${escapeHtml(cluster.vndb_id)}</span>` : ""}
+                  <span>${escapeHtml(clusterHeading)}</span>
+                  <span class="badge badge-type">${copies.length} 份副本</span>
+                </div>
+                ${reclaimText ? `<span class="badge badge-pwd">${escapeHtml(reclaimText)}</span>` : ""}
+              </div>
+              <div class="dedup-copy-list">
+                ${copies.map((copy) => {
+                  const locInfo = LOCATION_META[copy.location] || LOCATION_META.nas;
+                  const copyTitle = getDedupItemTitle(copy, isPosterMode);
+                  const copyPath = copy.local_rel_path || copy.nas_rel_path || "";
+                  const copySize = formatSize(copy.size_gb || copy.local_size_gb || copy.nas_size_gb) || "--";
+                  const pack = (copy.parent_pack || "").replace(/_/g, " ");
+                  return `
+                    <div class="dedup-copy-row">
+                      <div class="dedup-copy-main">
+                        <div class="dedup-copy-top">
+                          <span class="badge ${locInfo.cls}">${locInfo.text}</span>
+                          <span class="dedup-copy-name">${escapeHtml(copyTitle)}</span>
+                          ${pack ? `<span class="badge badge-tgz">${escapeHtml(pack)}</span>` : ""}
+                        </div>
+                        ${copyPath ? `<div class="dedup-copy-path">${escapeHtml(copyPath)}</div>` : ""}
+                        ${copy.notes ? `<div class="dedup-copy-note">备注：${escapeHtml(copy.notes)}</div>` : ""}
+                      </div>
+                      <div class="dedup-copy-right">
+                        <span class="dedup-size-tag">${escapeHtml(copySize)}</span>
+                        ${copy.id !== undefined ? `<button type="button" class="btn btn-xs btn-glass" data-dedup-open-id="${copy.id}">查看详情</button>` : ""}
+                      </div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+    } else if (activeTab === "both") {
+      if (bothItems.length === 0) {
+        tabContentHtml = `<div class="dedup-empty">当前没有同时存在于本机与 NAS 的双端重复项。</div>`;
+      } else {
+        tabContentHtml = `<div class="dedup-copy-list">${bothItems.map((it) => {
+          const title = getDedupItemTitle(it, isPosterMode);
+          const localSize = formatSize(it.local_size_gb) || "--";
+          const nasSize = formatSize(it.nas_size_gb) || "--";
+          return `
+            <div class="dedup-copy-row">
+              <div class="dedup-copy-main">
+                <div class="dedup-copy-top">
+                  <span class="badge badge-both">双端</span>
+                  <span class="dedup-copy-name">${escapeHtml(title)}</span>
+                </div>
+                ${it.local_rel_path ? `<div class="dedup-copy-path">💻 ${escapeHtml((state.agent.local_root || "").replace(/[\\/]+$/, "") ? `${(state.agent.local_root || "").replace(/[\\/]+$/, "")}\\${it.local_rel_path}` : it.local_rel_path)}</div>` : ""}
+                ${it.nas_rel_path ? `<div class="dedup-copy-path">🗄️ ${escapeHtml(it.nas_rel_path)}</div>` : ""}
+              </div>
+              <div class="dedup-copy-right">
+                <span class="badge badge-local">本机 ${escapeHtml(localSize)}</span>
+                <span class="badge badge-nas">NAS ${escapeHtml(nasSize)}</span>
+                ${it.id !== undefined ? `<button type="button" class="btn btn-xs btn-primary" data-dedup-open-id="${it.id}">查看 / 管理</button>` : ""}
+              </div>
+            </div>
+          `;
+        }).join("")}</div>`;
+      }
+    } else {
+      if (packOverlaps.length === 0) {
+        tabContentHtml = `<div class="dedup-empty">未检测到存在包含重叠关系的大合集。</div>`;
+      } else {
+        tabContentHtml = packOverlaps.map((ov) => {
+          const itemsArr = Array.isArray(ov.items)
+            ? ov.items
+            : (Array.isArray(ov.copies) ? ov.copies : []);
+          const ovTitle = ov.title || ov.label || ov.name || (ov.pack_a && ov.pack_b ? `${ov.pack_a} ⇄ ${ov.pack_b}` : "合集重叠提示");
+          const sizeStr = formatSize(ov.reclaimable_gb || ov.size_gb || ov.total_size_gb);
+          const noteText = ov.notes || ov.reason || ov.description || ov.message || "";
+          return `
+            <div class="dedup-cluster-card">
+              <div class="dedup-cluster-head">
+                <div class="dedup-cluster-title">
+                  <span class="badge badge-tgz">合集重叠</span>
+                  <span>${escapeHtml(ovTitle)}</span>
+                </div>
+                ${sizeStr ? `<span class="badge badge-pwd">${escapeHtml(sizeStr)}</span>` : ""}
+              </div>
+              ${noteText ? `<div class="dedup-copy-note" style="color:var(--text-secondary);">${escapeHtml(noteText)}</div>` : ""}
+              ${itemsArr.length > 0 ? `
+                <div class="dedup-copy-list">
+                  ${itemsArr.map((it) => {
+                    const locInfo = LOCATION_META[it.location] || LOCATION_META.nas;
+                    const t = getDedupItemTitle(it, isPosterMode);
+                    const p = it.local_rel_path || it.nas_rel_path || "";
+                    const sz = formatSize(it.size_gb || it.nas_size_gb || it.local_size_gb) || "--";
+                    return `
+                      <div class="dedup-copy-row">
+                        <div class="dedup-copy-main">
+                          <div class="dedup-copy-top">
+                            <span class="badge ${locInfo.cls}">${locInfo.text}</span>
+                            <span class="dedup-copy-name">${escapeHtml(t)}</span>
+                          </div>
+                          ${p ? `<div class="dedup-copy-path">${escapeHtml(p)}</div>` : ""}
+                        </div>
+                        <div class="dedup-copy-right">
+                          <span class="dedup-size-tag">${escapeHtml(sz)}</span>
+                          ${it.id !== undefined ? `<button type="button" class="btn btn-xs btn-glass" data-dedup-open-id="${it.id}">查看详情</button>` : ""}
+                        </div>
+                      </div>
+                    `;
+                  }).join("")}
+                </div>
+              ` : ""}
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    dom.dedupModalBody.innerHTML = `
+      <div class="dedup-header">
+        <h2 id="dedupModalTitle">🧹 空间查重与存储优化顾问</h2>
+        <button type="button" class="btn btn-xs btn-glass" id="dedupRefreshBtn">🔄 重新分析</button>
+      </div>
+
+      <div class="dedup-banner">
+        只读空间顾问：以下分析基于 VNDB 词条与双端路径自动聚类，绝不会自动删除任何文件，仅供您对比版本与释放空间参考。
+      </div>
+
+      <div class="dedup-kpi-grid">
+        <div class="dedup-kpi-card kpi-emerald">
+          <span class="dedup-kpi-label">本机双端重复占用</span>
+          <span class="dedup-kpi-value">${bothCount} 项</span>
+          <span class="dedup-kpi-sub">可随时释放本机 ${localReclaimGb.toFixed(2)} GB</span>
+        </div>
+        <div class="dedup-kpi-card kpi-amber">
+          <span class="dedup-kpi-label">跨合集/多版本重复词条</span>
+          <span class="dedup-kpi-value">${clustersCount} 组</span>
+          <span class="dedup-kpi-sub">冗余约 ${nasReclaimGb.toFixed(2)} GB</span>
+        </div>
+        <div class="dedup-kpi-card kpi-violet">
+          <span class="dedup-kpi-label">大合集包含重叠</span>
+          <span class="dedup-kpi-value">${overlapsCount} 组</span>
+          <span class="dedup-kpi-sub">建议对照版本后手动整理</span>
+        </div>
+      </div>
+
+      <div class="dedup-tabs" id="dedupTabs" role="tablist">
+        <button type="button" class="dedup-tab-btn ${activeTab === "clusters" ? "active" : ""}" data-dedup-tab="clusters">
+          <span>跨包/多版本重复</span>
+          <span class="dedup-tab-count">${vndbClusters.length}</span>
+        </button>
+        <button type="button" class="dedup-tab-btn ${activeTab === "both" ? "active" : ""}" data-dedup-tab="both">
+          <span>双端皆有</span>
+          <span class="dedup-tab-count">${bothItems.length}</span>
+        </button>
+        <button type="button" class="dedup-tab-btn ${activeTab === "overlaps" ? "active" : ""}" data-dedup-tab="overlaps">
+          <span>合集重叠提示</span>
+          <span class="dedup-tab-count">${packOverlaps.length}</span>
+        </button>
+      </div>
+
+      <div class="dedup-list" id="dedupTabContent">
+        ${tabContentHtml}
+      </div>
+    `;
+
+    const refreshBtn = document.getElementById("dedupRefreshBtn");
+    if (refreshBtn) refreshBtn.addEventListener("click", openDedupModal);
+
+    const tabsEl = document.getElementById("dedupTabs");
+    if (tabsEl) {
+      tabsEl.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-dedup-tab]");
+        if (!btn) return;
+        state.dedup.activeTab = btn.dataset.dedupTab;
+        renderDedupModal();
+      });
+    }
+
+    const contentEl = document.getElementById("dedupTabContent");
+    if (contentEl) {
+      contentEl.addEventListener("click", (e) => {
+        const openBtn = e.target.closest("[data-dedup-open-id]");
+        if (!openBtn) return;
+        const targetId = Number(openBtn.dataset.dedupOpenId);
+        if (Number.isFinite(targetId)) {
+          closeDedupModal();
+          openDetailModal(targetId);
+        }
+      });
+    }
+  }
+
+  /* ========================================================================
+     Feature 5b: Optional Access PIN Lock UI
+     ======================================================================== */
+
+  function renderLockBtn() {
+    if (!dom.lockBtn) return;
+    const openIcon = dom.lockBtn.querySelector(".icon-lock-open");
+    const closedIcon = dom.lockBtn.querySelector(".icon-lock-closed");
+    const enabled = Boolean(state.auth.pin_enabled);
+    const authed = Boolean(state.auth.authenticated);
+
+    if (openIcon) openIcon.classList.toggle("hidden", enabled);
+    if (closedIcon) closedIcon.classList.toggle("hidden", !enabled);
+
+    if (!enabled) {
+      dom.lockBtn.classList.remove("lock-active");
+      if (dom.lockBtnText) dom.lockBtnText.textContent = "访问锁";
+      dom.lockBtn.title = "设置局域网访问口令锁";
+    } else if (authed) {
+      dom.lockBtn.classList.add("lock-active");
+      if (dom.lockBtnText) dom.lockBtnText.textContent = "已解锁";
+      dom.lockBtn.title = "访问口令锁已开启（点击立即锁定或修改口令）";
+    } else {
+      dom.lockBtn.classList.add("lock-active");
+      if (dom.lockBtnText) dom.lockBtnText.textContent = "已锁定";
+      dom.lockBtn.title = "当前已锁定，请输入口令解锁";
+    }
+  }
+
+  function showLockOverlay() {
+    document.body.classList.add("app-locked");
+    if (dom.posterGrid) {
+      dom.posterGrid.classList.add("hidden");
+      dom.posterGrid.innerHTML = "";
+    }
+    if (dom.tableWrap) dom.tableWrap.classList.add("hidden");
+    if (dom.tableBody) dom.tableBody.innerHTML = "";
+    if (dom.emptyState) dom.emptyState.classList.add("hidden");
+    if (dom.agentPopover) dom.agentPopover.classList.add("hidden");
+    if (dom.detailModalBackdrop && !dom.detailModalBackdrop.classList.contains("hidden")) {
+      closeDetailModal();
+    }
+    if (dom.dedupModalBackdrop && !dom.dedupModalBackdrop.classList.contains("hidden")) {
+      closeDedupModal();
+    }
+    if (dom.lockModalBackdrop && !dom.lockModalBackdrop.classList.contains("hidden")) {
+      closeLockModal();
+    }
+    if (dom.lockErrorMsg) {
+      dom.lockErrorMsg.textContent = "";
+      dom.lockErrorMsg.classList.add("hidden");
+    }
+    if (dom.lockPinInput) dom.lockPinInput.value = "";
+    if (dom.lockScreenOverlay) {
+      dom.lockScreenOverlay.classList.remove("hidden");
+      setTimeout(() => {
+        if (dom.lockPinInput) dom.lockPinInput.focus();
+      }, 60);
+    }
+  }
+
+  function hideLockOverlay() {
+    document.body.classList.remove("app-locked");
+    if (dom.lockScreenOverlay) dom.lockScreenOverlay.classList.add("hidden");
+    if (dom.lockErrorMsg) {
+      dom.lockErrorMsg.textContent = "";
+      dom.lockErrorMsg.classList.add("hidden");
+    }
+  }
+
+  async function handleUnlockSubmit(e) {
+    e.preventDefault();
+    const pin = dom.lockPinInput ? dom.lockPinInput.value : "";
+    if (!pin) {
+      if (dom.lockErrorMsg) {
+        dom.lockErrorMsg.textContent = "请输入访问口令";
+        dom.lockErrorMsg.classList.remove("hidden");
+      }
+      return;
+    }
+
+    if (dom.lockUnlockBtn) {
+      dom.lockUnlockBtn.disabled = true;
+      dom.lockUnlockBtn.textContent = "正在验证...";
+    }
+    if (dom.lockErrorMsg) dom.lockErrorMsg.classList.add("hidden");
+
+    try {
+      const resp = await fetch("/api/auth/unlock", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin }),
+      });
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch (_) {
+        data = null;
+      }
+      if (!resp.ok || (data && data.ok === false)) {
+        const msg = (data && (data.error || data.message)) || "访问口令错误，请重试";
+        throw new Error(msg);
+      }
+      if (data && data.token) {
+        setAuthToken(data.token);
+      }
+      state.auth.pin_enabled = true;
+      state.auth.authenticated = true;
+      renderLockBtn();
+      hideLockOverlay();
+      showToast("验证成功，欢迎回到 GalVault", "success", 2400);
+      await runInitialDataLoad();
+    } catch (err) {
+      if (dom.lockErrorMsg) {
+        dom.lockErrorMsg.textContent = err.message || "解锁失败";
+        dom.lockErrorMsg.classList.remove("hidden");
+      }
+      if (dom.lockPinInput) {
+        dom.lockPinInput.focus();
+        dom.lockPinInput.select();
+      }
+    } finally {
+      if (dom.lockUnlockBtn) {
+        dom.lockUnlockBtn.disabled = false;
+        dom.lockUnlockBtn.textContent = "解锁进入";
+      }
+    }
+  }
+
+  function openLockModal() {
+    dom.lockModalBackdrop.classList.remove("hidden");
+    syncBodyModalOpen();
+    renderLockModal();
+  }
+
+  function closeLockModal() {
+    dom.lockModalBackdrop.classList.add("hidden");
+    syncBodyModalOpen();
+  }
+
+  function renderLockModal() {
+    const enabled = Boolean(state.auth.pin_enabled);
+
+    if (!enabled) {
+      dom.lockModalBody.innerHTML = `
+        <h2 class="lock-modal-heading" id="lockModalTitle">🔒 访问口令锁设置</h2>
+        <div class="saves-note">开启后，局域网设备打开 GalVault 前必须输入访问口令，防止他人误入或窥屏。</div>
+        <div class="lock-modal-section">
+          <div class="form-field">
+            <label for="lockSetNewPin">设置访问口令（4~32 位字符）</label>
+            <input type="password" id="lockSetNewPin" class="form-input" minlength="4" maxlength="32" placeholder="输入 4~32 位新口令" autocomplete="new-password" />
+          </div>
+          <div class="form-field">
+            <label for="lockSetConfirmPin">确认访问口令</label>
+            <input type="password" id="lockSetConfirmPin" class="form-input" minlength="4" maxlength="32" placeholder="再次输入确认" autocomplete="new-password" />
+          </div>
+          <div id="lockModalFeedback" class="hidden"></div>
+          <button type="button" class="btn btn-primary full-width" id="lockEnableBtn">🔒 启用访问口令锁</button>
+        </div>
+      `;
+
+      const enableBtn = document.getElementById("lockEnableBtn");
+      const newPinEl = document.getElementById("lockSetNewPin");
+      const confirmEl = document.getElementById("lockSetConfirmPin");
+      const fbEl = document.getElementById("lockModalFeedback");
+
+      const showFb = (msg, isErr = true) => {
+        if (!fbEl) return;
+        fbEl.className = isErr ? "lock-error" : "lock-success";
+        fbEl.textContent = msg;
+      };
+
+      const submitEnable = async () => {
+        const np = (newPinEl.value || "").trim();
+        const cp = (confirmEl.value || "").trim();
+        if (np.length < 4 || np.length > 32) {
+          showFb("口令长度必须为 4~32 位字符");
+          return;
+        }
+        if (np !== cp) {
+          showFb("两次输入的口令不一致");
+          return;
+        }
+        enableBtn.disabled = true;
+        enableBtn.textContent = "保存中...";
+        try {
+          const res = await apiJson("/api/auth/set_pin", {
+            method: "POST",
+            body: JSON.stringify({ current_pin: "", new_pin: np }),
+          });
+          if (res && res.token) setAuthToken(res.token);
+          state.auth.pin_enabled = true;
+          state.auth.authenticated = true;
+          renderLockBtn();
+          closeLockModal();
+          showToast("访问口令锁已启用！", "success");
+        } catch (err) {
+          showFb(err.message || "设置失败");
+          enableBtn.disabled = false;
+          enableBtn.textContent = "🔒 启用访问口令锁";
+        }
+      };
+
+      if (enableBtn) enableBtn.addEventListener("click", submitEnable);
+      if (confirmEl) {
+        confirmEl.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") submitEnable();
+        });
+      }
+      return;
+    }
+
+    dom.lockModalBody.innerHTML = `
+      <h2 class="lock-modal-heading" id="lockModalTitle">🔒 访问口令锁管理</h2>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <span class="badge badge-local">● 口令保护已开启</span>
+        <button type="button" class="btn btn-sm btn-primary" id="lockNowBtn">🔒 立即锁定当前浏览器</button>
+      </div>
+
+      <div class="lock-modal-section">
+        <div class="lock-modal-subtitle">🔑 修改访问口令</div>
+        <div class="form-field">
+          <label for="lockChangeCurPin">当前口令</label>
+          <input type="password" id="lockChangeCurPin" class="form-input" placeholder="输入当前访问口令" autocomplete="current-password" />
+        </div>
+        <div class="form-field">
+          <label for="lockChangeNewPin">新口令（4~32 位字符）</label>
+          <input type="password" id="lockChangeNewPin" class="form-input" minlength="4" maxlength="32" placeholder="输入新口令" autocomplete="new-password" />
+        </div>
+        <div id="lockChangeFeedback" class="hidden"></div>
+        <button type="button" class="btn btn-sm btn-glass full-width" id="lockChangeBtn">确认修改口令</button>
+      </div>
+
+      <div class="lock-modal-section">
+        <div class="lock-modal-subtitle">🔓 关闭访问口令锁</div>
+        <div class="form-field">
+          <label for="lockDisableCurPin">验证当前口令后关闭</label>
+          <input type="password" id="lockDisableCurPin" class="form-input" placeholder="输入当前口令以关闭保护" autocomplete="current-password" />
+        </div>
+        <div id="lockDisableFeedback" class="hidden"></div>
+        <button type="button" class="btn btn-sm btn-danger full-width" id="lockDisableBtn">🔓 关闭访问口令锁</button>
+      </div>
+    `;
+
+    const lockNowBtn = document.getElementById("lockNowBtn");
+    if (lockNowBtn) {
+      lockNowBtn.addEventListener("click", async () => {
+        lockNowBtn.disabled = true;
+        try {
+          await apiJson("/api/auth/logout", { method: "POST" });
+        } catch (_) {
+          // Proceed with local lock even if server already expired session
+        }
+        setAuthToken("");
+        state.auth.authenticated = false;
+        state.items = [];
+        renderLockBtn();
+        closeLockModal();
+        showLockOverlay();
+      });
+    }
+
+    const changeBtn = document.getElementById("lockChangeBtn");
+    if (changeBtn) {
+      changeBtn.addEventListener("click", async () => {
+        const cur = (document.getElementById("lockChangeCurPin").value || "").trim();
+        const next = (document.getElementById("lockChangeNewPin").value || "").trim();
+        const fb = document.getElementById("lockChangeFeedback");
+        if (!cur) {
+          fb.className = "lock-error";
+          fb.textContent = "请输入当前口令";
+          return;
+        }
+        if (next.length < 4 || next.length > 32) {
+          fb.className = "lock-error";
+          fb.textContent = "新口令长度必须为 4~32 位字符";
+          return;
+        }
+        changeBtn.disabled = true;
+        changeBtn.textContent = "修改中...";
+        try {
+          const res = await apiJson("/api/auth/set_pin", {
+            method: "POST",
+            body: JSON.stringify({ current_pin: cur, new_pin: next }),
+          });
+          if (res && res.token) setAuthToken(res.token);
+          state.auth.pin_enabled = true;
+          state.auth.authenticated = true;
+          renderLockBtn();
+          closeLockModal();
+          showToast("访问口令已更新！", "success");
+        } catch (err) {
+          fb.className = "lock-error";
+          fb.textContent = err.message || "修改失败";
+          changeBtn.disabled = false;
+          changeBtn.textContent = "确认修改口令";
+        }
+      });
+    }
+
+    const disableBtn = document.getElementById("lockDisableBtn");
+    if (disableBtn) {
+      disableBtn.addEventListener("click", async () => {
+        const cur = (document.getElementById("lockDisableCurPin").value || "").trim();
+        const fb = document.getElementById("lockDisableFeedback");
+        if (!cur) {
+          fb.className = "lock-error";
+          fb.textContent = "请输入当前口令";
+          return;
+        }
+        disableBtn.disabled = true;
+        disableBtn.textContent = "正在关闭...";
+        try {
+          await apiJson("/api/auth/set_pin", {
+            method: "POST",
+            body: JSON.stringify({ current_pin: cur, new_pin: "" }),
+          });
+          setAuthToken("");
+          state.auth.pin_enabled = false;
+          state.auth.authenticated = true;
+          renderLockBtn();
+          closeLockModal();
+          showToast("已关闭访问口令锁", "info");
+        } catch (err) {
+          fb.className = "lock-error";
+          fb.textContent = err.message || "关闭失败";
+          disableBtn.disabled = false;
+          disableBtn.textContent = "🔓 关闭访问口令锁";
+        }
+      });
+    }
+  }
+
   /* ========================================================================
      Scan NAS & Batch Scrape Polling
      ======================================================================== */
@@ -1760,10 +3072,7 @@
       await loadStats();
       await loadItems();
       if (!silent) {
-        const syncedCount = res && res.synced_count !== undefined
-          ? res.synced_count
-          : (res && res.count !== undefined ? res.count : "?");
-        showToast(`已同步本机游戏库清单（共 ${syncedCount} 项）`, "success");
+        showToast(`已同步本机 D:\\gal 清单（共 ${res && res.count !== undefined ? res.count : "?"} 项）`, "success");
       }
     } catch (err) {
       if (!silent) showToast(`同步本机清单失败：${err.message}`, "error");
@@ -1781,20 +3090,29 @@
       state.agent.tasks = tasks;
 
       let hasRunning = false;
-      let newlyFinished = false;
+      let newlyFinishedInstall = false;
+      let newlyFinishedArchive = false;
 
       for (const t of tasks) {
-        if (t.status === "running") {
+        const isActive = t.status === "running" || t.status === "queued";
+        const isArchive = t.task_type === "archive";
+        const label = t.target_folder || t.local_rel_path || t.archive_name || "任务";
+        if (isActive) {
           hasRunning = true;
           state.knownRunningTaskIds.add(t.task_id);
           state.dismissedTaskIds.delete(t.task_id);
         } else if (state.knownRunningTaskIds.has(t.task_id)) {
           state.knownRunningTaskIds.delete(t.task_id);
           if (t.status === "done") {
-            newlyFinished = true;
-            showToast(`《${t.target_folder}》拉取并解压完成，正在同步清单...`, "success", 4500);
+            if (isArchive) {
+              newlyFinishedArchive = true;
+              showToast(`《${label}》已成功压缩归档至 NAS！`, "success", 5000);
+            } else {
+              newlyFinishedInstall = true;
+              showToast(`《${label}》拉取并解压完成，正在同步清单...`, "success", 4500);
+            }
           } else if (t.status === "error") {
-            showToast(`《${t.target_folder}》解压失败：${t.message || "未知错误"}`, "error", 6000);
+            showToast(`《${label}》${isArchive ? "归档失败" : "解压失败"}：${t.message || "未知错误"}`, "error", 6000);
           }
         }
       }
@@ -1808,13 +3126,17 @@
         state.taskPollTimer = null;
       }
 
-      if (newlyFinished) {
-        await syncLocalToServer({ silent: true });
+      if (newlyFinishedInstall || newlyFinishedArchive) {
+        if (newlyFinishedInstall) {
+          await syncLocalToServer({ silent: true });
+        } else {
+          await Promise.all([loadStats(), loadItems()]);
+        }
         if (state.activeModalItem) {
           openDetailModal(state.activeModalItem.id);
         }
       } else if (state.activeModalItem && hasRunning) {
-        // Refresh inline modal progress if this item is being installed
+        // Refresh inline modal progress if this item is being installed or archived
         const active = findActiveTaskForItem(state.activeModalItem);
         if (active) {
           renderDetailModal(state.activeModalItem);
@@ -1834,10 +3156,14 @@
         const pct = Math.min(100, Math.max(0, Math.round(Number(t.progress) || 0)));
         const statusColor = t.status === "done" ? "#6ee7b7" : t.status === "error" ? "#fca5a5" : "#38bdf8";
         const statusText = t.status === "done" ? "已完成" : t.status === "error" ? "失败" : `${pct}%`;
+        const isArchive = t.task_type === "archive";
+        const taskLabel = t.target_folder || t.local_rel_path || t.archive_name || "任务";
         return `
           <div class="mini-task-item">
             <div class="mini-task-top">
-              <span class="mini-task-name" title="${escapeHtml(t.target_folder)}">${escapeHtml(t.target_folder)}</span>
+              <span class="mini-task-name" title="${escapeHtml(taskLabel)}">
+                <span class="task-type-pill ${isArchive ? "task-type-archive" : "task-type-install"}">${isArchive ? "归档" : "拉取"}</span>${escapeHtml(taskLabel)}
+              </span>
               <span style="color:${statusColor};font-weight:600;">${statusText}</span>
             </div>
             <div class="progress-track" style="height:5px;">
@@ -1850,7 +3176,7 @@
 
     // 2. Floating Dock (show active or undismissed recent tasks)
     const visibleDockTasks = tasks.filter(
-      (t) => t.status === "running" || !state.dismissedTaskIds.has(t.task_id)
+      (t) => t.status === "running" || t.status === "queued" || !state.dismissedTaskIds.has(t.task_id)
     );
     if (visibleDockTasks.length === 0) {
       dom.tasksDock.classList.add("hidden");
@@ -1861,6 +3187,8 @@
     dom.tasksDockSpinner.classList.toggle("hidden", !hasRunning);
     dom.tasksDockList.innerHTML = visibleDockTasks.slice(0, 5).map((t) => {
       const pct = Math.min(100, Math.max(0, Math.round(Number(t.progress) || 0)));
+      const isArchive = t.task_type === "archive";
+      const taskLabel = t.target_folder || t.local_rel_path || t.archive_name || "任务";
       const badge = t.status === "done"
         ? `<span class="badge badge-local">已完成</span>`
         : t.status === "error"
@@ -1869,7 +3197,9 @@
       return `
         <div class="task-card">
           <div class="task-card-top">
-            <span class="task-folder" title="${escapeHtml(t.target_folder)}">${escapeHtml(t.target_folder)}</span>
+            <span class="task-folder" title="${escapeHtml(taskLabel)}">
+              <span class="task-type-pill ${isArchive ? "task-type-archive" : "task-type-install"}">${isArchive ? "归档" : "拉取"}</span>${escapeHtml(taskLabel)}
+            </span>
             ${badge}
           </div>
           <div class="progress-track">
@@ -1956,6 +3286,9 @@
     window.addEventListener("keydown", (e) => {
       if (e.key === "Alt") document.body.classList.add("alt-pressed");
 
+      const isLocked = dom.lockScreenOverlay && !dom.lockScreenOverlay.classList.contains("hidden");
+      if (isLocked) return;
+
       // Ctrl + K global search shortcut
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -1966,7 +3299,11 @@
 
       // ESC closes modal or popovers
       if (e.key === "Escape") {
-        if (!dom.detailModalBackdrop.classList.contains("hidden")) {
+        if (dom.lockModalBackdrop && !dom.lockModalBackdrop.classList.contains("hidden")) {
+          closeLockModal();
+        } else if (dom.dedupModalBackdrop && !dom.dedupModalBackdrop.classList.contains("hidden")) {
+          closeDedupModal();
+        } else if (!dom.detailModalBackdrop.classList.contains("hidden")) {
           closeDetailModal();
         } else if (!dom.agentPopover.classList.contains("hidden")) {
           dom.agentPopover.classList.add("hidden");
@@ -2036,6 +3373,35 @@
 
     // Scan NAS
     dom.scanNasBtn.addEventListener("click", triggerScanNas);
+
+    // Duplicate & Storage Advisor
+    if (dom.dedupBtn) {
+      dom.dedupBtn.addEventListener("click", openDedupModal);
+    }
+    if (dom.dedupModalCloseBtn) {
+      dom.dedupModalCloseBtn.addEventListener("click", closeDedupModal);
+    }
+    if (dom.dedupModalBackdrop) {
+      dom.dedupModalBackdrop.addEventListener("click", (e) => {
+        if (e.target === dom.dedupModalBackdrop) closeDedupModal();
+      });
+    }
+
+    // Access PIN Lock Controls
+    if (dom.lockBtn) {
+      dom.lockBtn.addEventListener("click", openLockModal);
+    }
+    if (dom.lockModalCloseBtn) {
+      dom.lockModalCloseBtn.addEventListener("click", closeLockModal);
+    }
+    if (dom.lockModalBackdrop) {
+      dom.lockModalBackdrop.addEventListener("click", (e) => {
+        if (e.target === dom.lockModalBackdrop) closeLockModal();
+      });
+    }
+    if (dom.lockUnlockForm) {
+      dom.lockUnlockForm.addEventListener("submit", handleUnlockSubmit);
+    }
 
     // Batch Scrape Bar
     dom.batchScrapeToggleBtn.addEventListener("click", () => {
@@ -2126,9 +3492,12 @@
             await agentJson("/api/launch", {
               method: "POST",
               body: JSON.stringify({
+                item_id: item.id,
+                romaji_key: item.romaji_key,
                 local_rel_path: item.local_rel_path,
                 exe: exes[0],
                 use_le: false,
+                server_url: window.location.origin,
               }),
             });
             showToast(`已启动 ${exes[0]}`, "success");
@@ -2156,11 +3525,11 @@
     // Floating Tasks Dock Dismiss
     dom.tasksDockCloseBtn.addEventListener("click", () => {
       for (const t of state.agent.tasks) {
-        if (t.status !== "running") {
+        if (t.status !== "running" && t.status !== "queued") {
           state.dismissedTaskIds.add(t.task_id);
         }
       }
-      const anyRunning = state.agent.tasks.some((t) => t.status === "running");
+      const anyRunning = state.agent.tasks.some((t) => t.status === "running" || t.status === "queued");
       renderAgentTasksUi(state.agent.tasks, anyRunning);
     });
   }
@@ -2168,6 +3537,53 @@
   /* ========================================================================
      Bootstrap
      ======================================================================== */
+
+  async function runInitialDataLoad() {
+    await Promise.all([
+      loadStats(),
+      loadItems({ showSkeleton: true }),
+      pollScrapeStatus(true),
+      pingAgent(false),
+    ]);
+    state.dataLoadedOnce = true;
+
+    // Periodic passive health check for Windows Local Helper Agent every 20s
+    if (!state.agentPingTimer) {
+      state.agentPingTimer = setInterval(() => {
+        if (!document.hidden && (!state.auth.pin_enabled || state.auth.authenticated)) {
+          pingAgent(false);
+        }
+      }, 20000);
+    }
+  }
+
+  async function checkAuthStatus() {
+    try {
+      const resp = await fetch("/api/auth/status", {
+        credentials: "same-origin",
+        headers: {
+          ...getAuthHeaders(),
+        },
+      });
+      if (!resp.ok) {
+        // Older backend without auth endpoint: default unlocked
+        state.auth.pin_enabled = false;
+        state.auth.authenticated = true;
+        renderLockBtn();
+        return true;
+      }
+      const data = await resp.json();
+      state.auth.pin_enabled = Boolean(data && data.pin_enabled);
+      state.auth.authenticated = data && data.authenticated !== undefined ? Boolean(data.authenticated) : !state.auth.pin_enabled;
+      renderLockBtn();
+      return !state.auth.pin_enabled || state.auth.authenticated;
+    } catch (_) {
+      state.auth.pin_enabled = false;
+      state.auth.authenticated = true;
+      renderLockBtn();
+      return true;
+    }
+  }
 
   async function init() {
     cacheDom();
@@ -2178,18 +3594,14 @@
     updateSearchClearUi();
     bindGlobalEvents();
 
-    // Parallel initial load
-    await Promise.all([
-      loadStats(),
-      loadItems({ showSkeleton: true }),
-      pollScrapeStatus(true),
-      pingAgent(false),
-    ]);
+    const canAccess = await checkAuthStatus();
+    if (!canAccess) {
+      showLockOverlay();
+      return;
+    }
 
-    // Periodic passive health check for Windows Local Helper Agent every 20s
-    state.agentPingTimer = setInterval(() => {
-      if (!document.hidden) pingAgent(false);
-    }, 20000);
+    hideLockOverlay();
+    await runInitialDataLoad();
   }
 
   document.addEventListener("DOMContentLoaded", init);

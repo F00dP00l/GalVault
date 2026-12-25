@@ -7,5 +7,7 @@
   "bz_path": "C:\\Program Files\\Bandizip\\bz.exe",
   "sevenzip_path": "C:\\Program Files\\7-Zip\\7z.exe",
   "le_proc_path": "",
-  "collection_folders": []
+  "collection_folders": [],
+  "agent_token": "",
+  "enable_tray": true
 }

@@ -23,6 +23,9 @@ APP_DATA_DIR = os.environ.get(
 COVERS_DIR = os.environ.get(
     "GAL_COVERS_DIR", os.path.join(GAL_ROOT, "00_Manager", "covers")
 )
+SAVES_DIR = os.environ.get(
+    "GAL_SAVES_DIR", os.path.join(GAL_ROOT, "00_Manager", "saves")
+)
 DB_PATH = os.path.join(APP_DATA_DIR, "galvault.db")
 
 _DB_LOCK = threading.RLock()
@@ -58,6 +61,11 @@ ITEM_COLUMNS = (
     "play_status",
     "favorite",
     "notes",
+    "play_time_minutes",
+    "last_played_at",
+    "save_backup_at",
+    "save_backup_count",
+    "archive_subitems",
 )
 
 EDITABLE_FIELDS = {
@@ -81,6 +89,9 @@ EDITABLE_FIELDS = {
     "play_status",
     "favorite",
     "notes",
+    "play_time_minutes",
+    "last_played_at",
+    "archive_subitems",
 }
 
 _NORM_SUFFIX_RE = re.compile(
@@ -112,6 +123,7 @@ def _ensure_dirs(db_path: str) -> None:
     if parent:
         os.makedirs(parent, exist_ok=True)
     os.makedirs(COVERS_DIR, exist_ok=True)
+    os.makedirs(SAVES_DIR, exist_ok=True)
 
 
 def init_db(db_path: Optional[str] = None) -> str:
@@ -160,6 +172,11 @@ def init_db(db_path: Optional[str] = None) -> str:
                 play_status TEXT NOT NULL DEFAULT 'unplayed',
                 favorite INTEGER NOT NULL DEFAULT 0,
                 notes TEXT NOT NULL DEFAULT '',
+                play_time_minutes INTEGER NOT NULL DEFAULT 0,
+                last_played_at REAL NOT NULL DEFAULT 0.0,
+                save_backup_at REAL NOT NULL DEFAULT 0.0,
+                save_backup_count INTEGER NOT NULL DEFAULT 0,
+                archive_subitems TEXT NOT NULL DEFAULT '[]',
                 updated_at REAL NOT NULL DEFAULT 0.0
             );
 
@@ -176,6 +193,21 @@ def init_db(db_path: Optional[str] = None) -> str:
             );
             """
         )
+        # Idempotent schema migration for pre-v1.2 databases
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(items)").fetchall()
+        }
+        migrations = [
+            ("play_time_minutes", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_played_at", "REAL NOT NULL DEFAULT 0.0"),
+            ("save_backup_at", "REAL NOT NULL DEFAULT 0.0"),
+            ("save_backup_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("archive_subitems", "TEXT NOT NULL DEFAULT '[]'"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE items ADD COLUMN {col_name} {col_def}")
         conn.commit()
     return target_path
 
@@ -221,7 +253,23 @@ def _parse_json_list(raw: Any) -> List[str]:
     return []
 
 
+def _parse_json_objects(raw: Any) -> List[Dict[str, Any]]:
+    if isinstance(raw, list):
+        return [dict(x) for x in raw if isinstance(x, dict)]
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                return [dict(x) for x in data if isinstance(x, dict)]
+        except Exception:
+            return []
+    return []
+
+
 def row_to_item(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "id": int(row["id"]),
         "romaji_key": row["romaji_key"] or "",
@@ -251,6 +299,11 @@ def row_to_item(row: sqlite3.Row) -> Dict[str, Any]:
         "play_status": row["play_status"] or "unplayed",
         "favorite": int(row["favorite"] or 0),
         "notes": row["notes"] or "",
+        "play_time_minutes": int(row["play_time_minutes"] or 0) if "play_time_minutes" in keys else 0,
+        "last_played_at": float(row["last_played_at"] or 0.0) if "last_played_at" in keys else 0.0,
+        "save_backup_at": float(row["save_backup_at"] or 0.0) if "save_backup_at" in keys else 0.0,
+        "save_backup_count": int(row["save_backup_count"] or 0) if "save_backup_count" in keys else 0,
+        "archive_subitems": _parse_json_objects(row["archive_subitems"]) if "archive_subitems" in keys else [],
     }
 
 
@@ -302,10 +355,13 @@ def get_stats() -> Dict[str, Any]:
                 COUNT(*) AS total,
                 SUM(CASE WHEN location IN ('local', 'both') THEN 1 ELSE 0 END) AS local_count,
                 SUM(CASE WHEN location IN ('nas', 'both') THEN 1 ELSE 0 END) AS nas_count,
+                SUM(CASE WHEN location = 'both' THEN 1 ELSE 0 END) AS both_count,
                 SUM(CASE WHEN item_type = 'tgz_subitem' THEN 1 ELSE 0 END) AS tgz_count,
                 SUM(CASE WHEN (cover_url != '' OR vndb_id != '' OR bgm_id != '') THEN 1 ELSE 0 END) AS scraped_count,
                 SUM(CASE WHEN location IN ('local', 'both') AND parent_pack = '' THEN local_size_gb ELSE 0.0 END) AS local_total_gb,
-                SUM(CASE WHEN location IN ('nas', 'both') AND item_type != 'tgz_subitem' THEN nas_size_gb ELSE 0.0 END) AS nas_total_gb
+                SUM(CASE WHEN location IN ('nas', 'both') AND item_type != 'tgz_subitem' THEN nas_size_gb ELSE 0.0 END) AS nas_total_gb,
+                SUM(play_time_minutes) AS total_play_minutes,
+                SUM(CASE WHEN save_backup_count > 0 THEN 1 ELSE 0 END) AS saved_games_count
             FROM items
             """
         ).fetchone()
@@ -314,19 +370,25 @@ def get_stats() -> Dict[str, Any]:
                 "total": 0,
                 "local_count": 0,
                 "nas_count": 0,
+                "both_count": 0,
                 "tgz_count": 0,
                 "scraped_count": 0,
                 "local_total_gb": 0.0,
                 "nas_total_gb": 0.0,
+                "total_play_minutes": 0,
+                "saved_games_count": 0,
             }
         return {
             "total": int(row["total"] or 0),
             "local_count": int(row["local_count"] or 0),
             "nas_count": int(row["nas_count"] or 0),
+            "both_count": int(row["both_count"] or 0),
             "tgz_count": int(row["tgz_count"] or 0),
             "scraped_count": int(row["scraped_count"] or 0),
             "local_total_gb": round(float(row["local_total_gb"] or 0.0), 2),
             "nas_total_gb": round(float(row["nas_total_gb"] or 0.0), 2),
+            "total_play_minutes": int(row["total_play_minutes"] or 0),
+            "saved_games_count": int(row["saved_games_count"] or 0),
         }
 
 
@@ -415,6 +477,9 @@ def query_items(params: Dict[str, str]) -> Tuple[List[Dict[str, Any]], int]:
         "id_asc": "id ASC",
         "id_desc": "id DESC",
         "newest": "id DESC",
+        "playtime": "play_time_minutes DESC, last_played_at DESC, id ASC",
+        "play_time_desc": "play_time_minutes DESC, last_played_at DESC, id ASC",
+        "last_played": "last_played_at DESC, id ASC",
     }
     order_by = sort_map.get(
         sort_key,
@@ -448,11 +513,23 @@ def update_item(
             continue
         if key in ("tags", "local_exes"):
             val = json.dumps(_parse_json_list(val), ensure_ascii=False)
+        elif key == "archive_subitems":
+            val = json.dumps(_parse_json_objects(val), ensure_ascii=False)
         elif key in ("rating", "local_size_gb", "nas_size_gb"):
             try:
                 val = round(float(val or 0.0), 2)
             except (TypeError, ValueError):
                 val = 0.0
+        elif key in ("last_played_at", "save_backup_at"):
+            try:
+                val = float(val or 0.0)
+            except (TypeError, ValueError):
+                val = 0.0
+        elif key in ("play_time_minutes", "save_backup_count"):
+            try:
+                val = max(0, int(val or 0))
+            except (TypeError, ValueError):
+                val = 0
         elif key in ("votecount", "favorite", "is_nsfw_cover"):
             if isinstance(val, bool):
                 val = 1 if val else 0
@@ -799,3 +876,505 @@ def upsert_local_items(local_entries: List[Dict[str, Any]], local_root: str = ""
         )
         conn.commit()
     return synced
+
+
+def _find_item_row(
+    conn: sqlite3.Connection,
+    item_id: Any = None,
+    local_rel_path: str = "",
+    romaji_key: str = "",
+    nas_rel_path: str = "",
+) -> Optional[sqlite3.Row]:
+    """Locate an existing item row by item_id, normalized local_rel_path, romaji_key, or nas_rel_path."""
+    if item_id is not None and str(item_id).strip() != "":
+        try:
+            iid = int(item_id)
+            if iid > 0:
+                row = conn.execute("SELECT * FROM items WHERE id = ?", (iid,)).fetchone()
+                if row is not None:
+                    return row
+        except (TypeError, ValueError):
+            pass
+
+    norm_local = (local_rel_path or "").replace("\\", "/").strip("/")
+    if norm_local:
+        row = conn.execute(
+            "SELECT * FROM items WHERE local_rel_path = ? ORDER BY id ASC LIMIT 1",
+            (norm_local,),
+        ).fetchone()
+        if row is not None:
+            return row
+        norm_local_l = norm_local.lower()
+        for r in conn.execute("SELECT * FROM items WHERE local_rel_path != ''").fetchall():
+            if (r["local_rel_path"] or "").replace("\\", "/").strip("/").lower() == norm_local_l:
+                return r
+
+    nk = normalize_romaji_key(romaji_key or "")
+    if nk:
+        matches: List[sqlite3.Row] = []
+        for r in conn.execute("SELECT * FROM items").fetchall():
+            if normalize_romaji_key(r["romaji_key"] or "") == nk:
+                matches.append(r)
+        if matches:
+            matches.sort(
+                key=lambda r: (
+                    1 if r["item_type"] == "tgz_subitem" else 0,
+                    0 if r["location"] in ("local", "both") else 1,
+                    r["id"],
+                )
+            )
+            return matches[0]
+
+    norm_nas = (nas_rel_path or "").replace("\\", "/").strip("/")
+    if norm_nas:
+        row = conn.execute(
+            "SELECT * FROM items WHERE nas_rel_path = ? ORDER BY id ASC LIMIT 1",
+            (norm_nas,),
+        ).fetchone()
+        if row is not None:
+            return row
+
+    return None
+
+
+def complete_archive_to_nas(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Record completion of a Local -> NAS cold archive operation while preserving
+    100% of scraped metadata, playtime, save backups, notes, and favorites.
+    """
+    item_id = payload.get("item_id")
+    local_rel_path = (str(payload.get("local_rel_path") or "")).replace("\\", "/").strip("/")
+    romaji_key = str(payload.get("romaji_key") or "").strip()
+    nas_rel_path = (str(payload.get("nas_rel_path") or "")).replace("\\", "/").strip("/")
+    try:
+        nas_size_gb = round(float(payload.get("nas_size_gb") or 0.0), 2)
+    except (TypeError, ValueError):
+        nas_size_gb = 0.0
+    deleted_local = bool(payload.get("deleted_local", False))
+    item_type = str(payload.get("item_type") or "").strip().lower()
+    parent_pack = str(payload.get("parent_pack") or "").strip()
+    now = time.time()
+
+    with _DB_LOCK:
+        conn = _get_conn()
+        row = _find_item_row(
+            conn,
+            item_id=item_id,
+            local_rel_path=local_rel_path,
+            romaji_key=romaji_key,
+            nas_rel_path=nas_rel_path,
+        )
+        if row is None:
+            if not nas_rel_path:
+                return None
+            # Insert a minimal record if archiving a brand-new folder not yet in DB
+            inferred_key = romaji_key or os.path.splitext(os.path.basename(nas_rel_path))[0]
+            inferred_type = item_type or ("series" if parent_pack else "single")
+            loc = "nas" if deleted_local else ("both" if local_rel_path else "nas")
+            cur = conn.execute(
+                """
+                INSERT INTO items (
+                    romaji_key, item_type, location, local_rel_path, local_exes,
+                    local_size_gb, nas_rel_path, nas_size_gb, parent_pack, updated_at
+                ) VALUES (?, ?, ?, ?, '[]', 0.0, ?, ?, ?, ?)
+                """,
+                (
+                    inferred_key,
+                    inferred_type,
+                    loc,
+                    "" if deleted_local else local_rel_path,
+                    nas_rel_path,
+                    nas_size_gb,
+                    parent_pack,
+                    now,
+                ),
+            )
+            conn.commit()
+            new_row = conn.execute("SELECT * FROM items WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return row_to_item(new_row) if new_row else None
+
+        new_parent_pack = row["parent_pack"] or parent_pack
+        new_item_type = row["item_type"] or item_type or "single"
+        if deleted_local:
+            conn.execute(
+                """
+                UPDATE items SET
+                    nas_rel_path = ?,
+                    nas_size_gb = ?,
+                    location = 'nas',
+                    local_rel_path = '',
+                    local_exes = '[]',
+                    local_size_gb = 0.0,
+                    parent_pack = ?,
+                    item_type = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (nas_rel_path, nas_size_gb, new_parent_pack, new_item_type, now, row["id"]),
+            )
+        else:
+            new_loc = "both" if (row["local_rel_path"] or local_rel_path) else "nas"
+            kept_local = row["local_rel_path"] or local_rel_path
+            conn.execute(
+                """
+                UPDATE items SET
+                    nas_rel_path = ?,
+                    nas_size_gb = ?,
+                    location = ?,
+                    local_rel_path = ?,
+                    parent_pack = ?,
+                    item_type = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    nas_rel_path,
+                    nas_size_gb,
+                    new_loc,
+                    kept_local,
+                    new_parent_pack,
+                    new_item_type,
+                    now,
+                    row["id"],
+                ),
+            )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM items WHERE id = ?", (row["id"],)).fetchone()
+        return row_to_item(updated) if updated else None
+
+
+def record_playtime(
+    item_id: Any = None,
+    local_rel_path: str = "",
+    romaji_key: str = "",
+    added_minutes: Any = 0,
+    played_at: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Increment playtime for an item and auto-transition unplayed -> playing."""
+    try:
+        mins = max(0, int(added_minutes or 0))
+    except (TypeError, ValueError):
+        mins = 0
+    try:
+        ts = float(played_at) if played_at is not None and str(played_at).strip() != "" else time.time()
+    except (TypeError, ValueError):
+        ts = time.time()
+    now = time.time()
+
+    with _DB_LOCK:
+        conn = _get_conn()
+        row = _find_item_row(
+            conn,
+            item_id=item_id,
+            local_rel_path=local_rel_path,
+            romaji_key=romaji_key,
+        )
+        if row is None:
+            return None
+
+        cur_mins = int(row["play_time_minutes"] or 0)
+        new_mins = cur_mins + mins
+        cur_status = row["play_status"] or "unplayed"
+        new_status = "playing" if (cur_status == "unplayed" and mins > 0) else cur_status
+
+        conn.execute(
+            """
+            UPDATE items SET
+                play_time_minutes = ?,
+                last_played_at = ?,
+                play_status = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (new_mins, ts, new_status, now, row["id"]),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM items WHERE id = ?", (row["id"],)).fetchone()
+        return row_to_item(updated) if updated else None
+
+
+def safe_save_key(romaji_key: str, item_id: int = 0) -> str:
+    """Sanitize romaji_key into a safe directory name under SAVES_DIR."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", (romaji_key or "").strip()).strip("_")
+    return cleaned or f"item_{item_id}"
+
+
+def list_item_saves(item_id: int) -> Optional[Dict[str, Any]]:
+    """
+    Scan <SAVES_DIR>/<safe_save_key>/ for *.zip save backups, sort newest first,
+    sync save_backup_count and save_backup_at onto the DB row if changed, and return report.
+    """
+    item = get_item(item_id)
+    if item is None:
+        return None
+
+    key = safe_save_key(item["romaji_key"], item_id)
+    save_dir = os.path.join(SAVES_DIR, key)
+    backups: List[Dict[str, Any]] = []
+
+    if os.path.isdir(save_dir):
+        try:
+            entries = os.listdir(save_dir)
+        except OSError:
+            entries = []
+        for fn in entries:
+            if not fn.lower().endswith(".zip"):
+                continue
+            full = os.path.join(save_dir, fn)
+            if not os.path.isfile(full):
+                continue
+            try:
+                st = os.stat(full)
+                sz = st.st_size
+                mtime = float(st.st_mtime)
+            except OSError:
+                continue
+            backups.append(
+                {
+                    "filename": fn,
+                    "nas_rel_path": f"00_Manager/saves/{key}/{fn}",
+                    "size_kb": round(sz / 1024.0, 1),
+                    "created_at": mtime,
+                    "created_iso": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
+                }
+            )
+
+    backups.sort(key=lambda b: (-b["created_at"], b["filename"]))
+    new_count = len(backups)
+    new_at = backups[0]["created_at"] if backups else 0.0
+
+    if (
+        int(item.get("save_backup_count") or 0) != new_count
+        or abs(float(item.get("save_backup_at") or 0.0) - new_at) > 1e-3
+    ):
+        with _DB_LOCK:
+            conn = _get_conn()
+            conn.execute(
+                """
+                UPDATE items SET
+                    save_backup_count = ?,
+                    save_backup_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (new_count, new_at, time.time(), item_id),
+            )
+            conn.commit()
+
+    return {
+        "ok": True,
+        "item_id": item_id,
+        "save_key": key,
+        "saves_rel_dir": f"00_Manager/saves/{key}",
+        "backups": backups,
+    }
+
+
+def notify_item_saves(
+    item_id: Any = None,
+    local_rel_path: str = "",
+    romaji_key: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Locate item and rescan its save backup directory."""
+    with _DB_LOCK:
+        conn = _get_conn()
+        row = _find_item_row(
+            conn,
+            item_id=item_id,
+            local_rel_path=local_rel_path,
+            romaji_key=romaji_key,
+        )
+        if row is None:
+            return None
+        matched_id = int(row["id"])
+
+    res = list_item_saves(matched_id)
+    if res is None:
+        return None
+    updated_item = get_item(matched_id)
+    return {
+        "ok": True,
+        "item": updated_item,
+        "backups": res["backups"],
+    }
+
+
+_EPISODE_NUM_RE = re.compile(r"episode[_\s-]*(\d+)", re.IGNORECASE)
+_COLL_SERIES_SUFFIX_RE = re.compile(
+    r"(?:_(?:\d+_to_\d+|\d+_and_\d+|\d+in\d+|vol\d+_to_\d+|\d+_pack|pack|collection|trilogy|complete|series|\d+_\d+(?:_fd)?)).*$",
+    re.IGNORECASE,
+)
+
+
+def _collection_series_prefix(romaji_key: str) -> str:
+    s = (romaji_key or "").strip()
+    if not s:
+        return ""
+    s = _COLL_SERIES_SUFFIX_RE.sub("", s)
+    s = re.sub(r"[\s\-]+", "_", s)
+    s = re.sub(r"_+", "_", s).strip("_").lower()
+    return s
+
+
+def get_duplicates_report() -> Dict[str, Any]:
+    """
+    Purely READ-ONLY duplicate & space optimization analysis across all items.
+    """
+    all_items = get_all_items()
+
+    # 1. Both Local & NAS items
+    both_items = [it for it in all_items if it["location"] == "both"]
+    both_items.sort(key=lambda it: (-it["local_size_gb"], it["id"]))
+    local_reclaimable_gb = round(sum(it["local_size_gb"] for it in both_items), 2)
+
+    # 2. VNDB duplicate clusters (excluding collection & tool)
+    by_vndb: Dict[str, List[Dict[str, Any]]] = {}
+    for it in all_items:
+        vid = (it.get("vndb_id") or "").strip()
+        if not vid or it.get("item_type") in ("collection", "tool"):
+            continue
+        by_vndb.setdefault(vid, []).append(it)
+
+    vndb_clusters: List[Dict[str, Any]] = []
+    for vid, grp in by_vndb.items():
+        if len(grp) < 2:
+            continue
+        # Do NOT flag distinct numbered episodes inside the same parent_pack
+        packs_set = {it.get("parent_pack") or "" for it in grp}
+        if (
+            len(packs_set) == 1
+            and "" not in packs_set
+            and all(it.get("item_type") == "series" for it in grp)
+        ):
+            ep_nums = []
+            for it in grp:
+                m = _EPISODE_NUM_RE.search(it.get("romaji_key") or "")
+                ep_nums.append(m.group(1) if m else None)
+            if all(ep is not None for ep in ep_nums) and len(set(ep_nums)) == len(grp):
+                continue
+
+        grp_sorted = sorted(
+            grp,
+            key=lambda it: (-(it["nas_size_gb"] or it["local_size_gb"]), it["id"]),
+        )
+        sizes = [(it["nas_size_gb"] or it["local_size_gb"]) for it in grp_sorted]
+        total_gb = round(sum(sizes), 2)
+        max_single = max(sizes) if sizes else 0.0
+        reclaimable_gb = round(max(0.0, total_gb - max_single), 2)
+        title = next(
+            (
+                (it["title_cn"] or it["title_jp"] or it["romaji_key"])
+                for it in grp_sorted
+                if (it["title_cn"] or it["title_jp"] or it["romaji_key"])
+            ),
+            vid,
+        )
+        vndb_clusters.append(
+            {
+                "vndb_id": vid,
+                "title": title,
+                "count": len(grp_sorted),
+                "total_gb": total_gb,
+                "reclaimable_gb": reclaimable_gb,
+                "items": grp_sorted,
+            }
+        )
+
+    vndb_clusters.sort(key=lambda c: (-c["reclaimable_gb"], -c["total_gb"], c["vndb_id"]))
+    nas_duplicate_reclaimable_gb = round(
+        sum(c["reclaimable_gb"] for c in vndb_clusters), 2
+    )
+
+    # 3. Collection pack overlaps (same series prefix or standalone copies alongside a pack)
+    collections = [it for it in all_items if it.get("item_type") == "collection"]
+    coll_by_prefix: Dict[str, List[Dict[str, Any]]] = {}
+    for col in collections:
+        pref = _collection_series_prefix(col.get("romaji_key") or "")
+        if pref:
+            coll_by_prefix.setdefault(pref, []).append(col)
+
+    children_count_by_pack: Dict[str, int] = {}
+    for it in all_items:
+        pp = it.get("parent_pack") or ""
+        if pp:
+            children_count_by_pack[pp] = children_count_by_pack.get(pp, 0) + 1
+
+    pack_overlaps: List[Dict[str, Any]] = []
+    for pref, packs in coll_by_prefix.items():
+        pack_keys_l = {(p.get("romaji_key") or "").lower() for p in packs}
+        related_items = [
+            it
+            for it in all_items
+            if it.get("item_type") not in ("collection", "tool", "tgz_subitem")
+            and (it.get("parent_pack") or "").lower() not in pack_keys_l
+            and (
+                (it.get("parent_pack") or "").lower() == pref
+                or (it.get("romaji_key") or "").lower().startswith(pref + "_")
+            )
+        ]
+        if len(packs) < 2 and not related_items:
+            continue
+
+        packs_sorted = sorted(
+            packs,
+            key=lambda p: (-(p["nas_size_gb"] or p["local_size_gb"]), p["id"]),
+        )
+        related_sorted = sorted(
+            related_items,
+            key=lambda r: (-(r["nas_size_gb"] or r["local_size_gb"]), r["id"]),
+        )
+
+        pack_sizes = [(p["nas_size_gb"] or p["local_size_gb"]) for p in packs_sorted]
+        rel_sizes = [(r["nas_size_gb"] or r["local_size_gb"]) for r in related_sorted]
+        total_gb = round(sum(pack_sizes) + sum(rel_sizes), 2)
+        max_pack_gb = max(pack_sizes) if pack_sizes else 0.0
+        reclaimable_gb = round(max(0.0, total_gb - max_pack_gb), 2)
+
+        pack_desc = " / ".join(
+            f"{p['romaji_key']} ({(p['nas_size_gb'] or p['local_size_gb']):.2f} GB, {p['location'].upper()})"
+            for p in packs_sorted
+        )
+        note_parts = [f"合集包重叠：{pack_desc}"]
+        if related_sorted:
+            note_parts.append(f"另有 {len(related_sorted)} 个同系列独立/分卷条目")
+        child_notes = [
+            f"{p['romaji_key']} 含 {children_count_by_pack[p['romaji_key']]} 个子项"
+            for p in packs_sorted
+            if children_count_by_pack.get(p["romaji_key"], 0) > 0
+        ]
+        if child_notes:
+            note_parts.append("；".join(child_notes))
+
+        display_title = (
+            packs_sorted[0].get("title_cn")
+            or packs_sorted[0].get("title_jp")
+            or packs_sorted[0].get("romaji_key")
+            or pref
+        )
+        pack_overlaps.append(
+            {
+                "series_prefix": pref,
+                "title": display_title,
+                "packs": packs_sorted,
+                "related_items": related_sorted,
+                "total_gb": total_gb,
+                "reclaimable_gb": reclaimable_gb,
+                "note": "；".join(note_parts),
+            }
+        )
+
+    pack_overlaps.sort(key=lambda o: (-o["reclaimable_gb"], -o["total_gb"], o["series_prefix"]))
+
+    return {
+        "ok": True,
+        "summary": {
+            "both_count": len(both_items),
+            "local_reclaimable_gb": local_reclaimable_gb,
+            "duplicate_clusters_count": len(vndb_clusters),
+            "nas_duplicate_reclaimable_gb": nas_duplicate_reclaimable_gb,
+            "pack_overlaps_count": len(pack_overlaps),
+        },
+        "both_items": both_items,
+        "vndb_clusters": vndb_clusters,
+        "pack_overlaps": pack_overlaps,
+    }

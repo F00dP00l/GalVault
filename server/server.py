@@ -7,10 +7,13 @@ or directly on Windows/Linux Python 3.10+ with zero third-party pip dependencies
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
 import signal
 import sys
 import threading
@@ -18,8 +21,9 @@ import time
 import urllib.parse
 import uuid
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Ensure sibling modules import cleanly regardless of working directory
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +46,169 @@ mimetypes.add_type("image/svg+xml", ".svg")
 _ITEM_ID_RE = re.compile(r"^/api/items/(\d+)$")
 _ITEM_SCRAPE_RE = re.compile(r"^/api/items/(\d+)/scrape$")
 _ITEM_APPLY_RE = re.compile(r"^/api/items/(\d+)/apply_candidate$")
+_ITEM_SAVES_RE = re.compile(r"^/api/items/(\d+)/saves$")
+_ITEM_SUBITEMS_RE = re.compile(r"^/api/items/(\d+)/subitems$")
+
+# Optional Access PIN & Session state (100% stdlib)
+_AUTH_LOCK = threading.Lock()
+_SESSIONS: Dict[str, float] = {}
+_AUTH_FAILURES: Dict[str, List[float]] = {}
+_PIN_ITERATIONS = 120_000
+_SESSION_TTL = 30 * 86400  # 30 days
+_RATE_LIMIT_MAX_FAILS = 8
+_RATE_LIMIT_WINDOW_S = 60.0
+
+_PUBLIC_STATIC_PATHS = {
+    "",
+    "/",
+    "/index.html",
+    "/style.css",
+    "/app.js",
+    "/favicon.ico",
+}
+_AGENT_ALLOWED_PATHS = {
+    "/api/local/sync",
+    "/api/playtime/record",
+    "/api/archive/complete",
+    "/api/saves/notify",
+}
+
+
+def _hash_pin(pin: str, salt_hex: str) -> str:
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        pin.encode("utf-8"),
+        bytes.fromhex(salt_hex),
+        _PIN_ITERATIONS,
+    )
+    return dk.hex()
+
+
+def _is_pin_enabled() -> bool:
+    pin_salt = db.get_meta("pin_salt").strip()
+    pin_hash = db.get_meta("pin_hash").strip()
+    if pin_salt and pin_hash:
+        return True
+    env_pin = os.environ.get("GAL_PIN", "").strip()
+    if env_pin and db.get_meta("pin_disabled") != "1":
+        return True
+    return False
+
+
+def _verify_pin(pin: str) -> bool:
+    if not pin:
+        return False
+    pin_salt = db.get_meta("pin_salt").strip()
+    pin_hash = db.get_meta("pin_hash").strip()
+    if pin_salt and pin_hash:
+        try:
+            computed = _hash_pin(pin, pin_salt)
+            return hmac.compare_digest(computed, pin_hash)
+        except Exception:
+            return False
+    env_pin = os.environ.get("GAL_PIN", "").strip()
+    if env_pin and db.get_meta("pin_disabled") != "1":
+        return hmac.compare_digest(pin, env_pin)
+    return False
+
+
+def _create_session() -> str:
+    now = time.time()
+    tok = secrets.token_urlsafe(32)
+    with _AUTH_LOCK:
+        # Opportunistically prune expired sessions
+        expired = [k for k, exp in _SESSIONS.items() if exp <= now]
+        for k in expired:
+            _SESSIONS.pop(k, None)
+        _SESSIONS[tok] = now + _SESSION_TTL
+    return tok
+
+
+def _clear_all_sessions() -> None:
+    with _AUTH_LOCK:
+        _SESSIONS.clear()
+
+
+def _extract_session_token(handler: BaseHTTPRequestHandler) -> str:
+    tok = (handler.headers.get("X-GalVault-Token") or "").strip()
+    if tok:
+        return tok
+    auth_hdr = (handler.headers.get("Authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr[7:].strip()
+        if tok:
+            return tok
+    cookie_hdr = handler.headers.get("Cookie") or ""
+    if cookie_hdr:
+        try:
+            jar = SimpleCookie()
+            jar.load(cookie_hdr)
+            morsel = jar.get("galvault_session")
+            if morsel and morsel.value:
+                return morsel.value.strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _is_authenticated(handler: BaseHTTPRequestHandler) -> bool:
+    tok = _extract_session_token(handler)
+    if not tok:
+        return False
+    now = time.time()
+    with _AUTH_LOCK:
+        exp = _SESSIONS.get(tok)
+        if exp is None:
+            return False
+        if exp <= now:
+            _SESSIONS.pop(tok, None)
+            return False
+        return True
+
+
+def _is_trusted_agent(handler: BaseHTTPRequestHandler) -> bool:
+    configured = (db.get_meta("agent_token") or os.environ.get("GAL_AGENT_TOKEN", "")).strip()
+    if not configured:
+        return True
+    req_tok = (handler.headers.get("X-Agent-Token") or "").strip()
+    return bool(req_tok) and hmac.compare_digest(req_tok, configured)
+
+
+def _is_agent_route(path: str) -> bool:
+    return path.startswith("/api/agent_bridge/") or path in _AGENT_ALLOWED_PATHS
+
+
+def _is_rate_limited(client_ip: str) -> bool:
+    now = time.time()
+    cutoff = now - _RATE_LIMIT_WINDOW_S
+    with _AUTH_LOCK:
+        recent = [ts for ts in _AUTH_FAILURES.get(client_ip, []) if ts > cutoff]
+        if recent:
+            _AUTH_FAILURES[client_ip] = recent
+        else:
+            _AUTH_FAILURES.pop(client_ip, None)
+        return len(recent) >= _RATE_LIMIT_MAX_FAILS
+
+
+def _record_auth_failure(client_ip: str) -> None:
+    now = time.time()
+    cutoff = now - _RATE_LIMIT_WINDOW_S
+    with _AUTH_LOCK:
+        recent = [ts for ts in _AUTH_FAILURES.get(client_ip, []) if ts > cutoff]
+        recent.append(now)
+        _AUTH_FAILURES[client_ip] = recent
+
+
+def _clear_auth_failures(client_ip: str) -> None:
+    with _AUTH_LOCK:
+        _AUTH_FAILURES.pop(client_ip, None)
+
+
+def _session_cookie_header(token: str, max_age: int = _SESSION_TTL) -> Tuple[str, str]:
+    return (
+        "Set-Cookie",
+        f"galvault_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}",
+    )
 
 
 class _AgentRelay:
@@ -130,20 +297,47 @@ class GalVaultHandler(BaseHTTPRequestHandler):
         )
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, X-Requested-With",
+            "Content-Type, Authorization, X-Requested-With, X-GalVault-Token, X-Agent-Token",
         )
         self.send_header("Access-Control-Max-Age", "86400")
 
-    def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
+    def _send_json(
+        self,
+        data: Any,
+        status: int = HTTPStatus.OK,
+        extra_headers: Optional[List[Tuple[str, str]]] = None,
+    ) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self._send_cors_headers()
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def _check_auth_gate(self, path: str) -> bool:
+        if not _is_pin_enabled():
+            return True
+        if _is_authenticated(self):
+            return True
+        if path in _PUBLIC_STATIC_PATHS or path.startswith("/static/"):
+            return True
+        if path in ("/api/auth/status", "/api/auth/unlock", "/api/auth/logout", "/api/auth/set_pin"):
+            return True
+        if _is_agent_route(path) and _is_trusted_agent(self):
+            return True
+        self.close_connection = True
+        self._send_json(
+            {"ok": False, "auth_required": True, "error": "访问已锁定，请输入访问口令"},
+            status=HTTPStatus.UNAUTHORIZED,
+            extra_headers=[("Connection", "close")],
+        )
+        return False
 
     def _read_json_body(self) -> Optional[Dict[str, Any]]:
         raw_len = self.headers.get("Content-Length", "0")
@@ -225,13 +419,109 @@ class GalVaultHandler(BaseHTTPRequestHandler):
         params = {k: v[0] for k, v in qs.items() if v}
 
         try:
+            if not self._check_auth_gate(path):
+                return
+
+            if path == "/api/auth/status":
+                pin_enabled = _is_pin_enabled()
+                is_auth = _is_authenticated(self)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "pin_enabled": pin_enabled,
+                        "authenticated": (not pin_enabled) or is_auth,
+                    }
+                )
+                return
+
             if path == "/api/stats":
                 self._send_json(db.get_stats())
+                return
+
+            if path == "/api/duplicates":
+                self._send_json(db.get_duplicates_report())
                 return
 
             if path == "/api/items":
                 items, total = db.query_items(params)
                 self._send_json({"items": items, "total": total})
+                return
+
+            m_saves = _ITEM_SAVES_RE.match(path)
+            if m_saves:
+                res = db.list_item_saves(int(m_saves.group(1)))
+                if not res:
+                    self._send_json({"ok": False, "error": "Item not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json(res)
+                return
+
+            m_subitems = _ITEM_SUBITEMS_RE.match(path)
+            if m_subitems:
+                item_id = int(m_subitems.group(1))
+                item = db.get_item(item_id)
+                if not item:
+                    self._send_json({"ok": False, "error": "Item not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                refresh = params.get("refresh", "") == "1"
+                if item.get("archive_subitems") and not refresh:
+                    self._send_json(
+                        {"ok": True, "subitems": item["archive_subitems"], "cached": True}
+                    )
+                    return
+
+                nas_rel = (item.get("nas_rel_path") or "").replace("\\", "/").strip("/")
+                if nas_rel.lower().endswith((".zip", ".tar", ".tgz", ".tar.gz")):
+                    full_path = os.path.join(db.GAL_ROOT, *nas_rel.split("/"))
+                    if os.path.isfile(full_path):
+                        subitems = scanner.inspect_archive_subitems(full_path)
+                        if subitems is not None:
+                            db.update_item(item_id, {"archive_subitems": subitems})
+                            self._send_json(
+                                {"ok": True, "subitems": subitems, "cached": False}
+                            )
+                            return
+
+                if AGENT_RELAY.is_online():
+                    st_code, res_data = AGENT_RELAY.dispatch(
+                        "/api/list_archive",
+                        {
+                            "nas_rel_path": item.get("nas_rel_path") or "",
+                            "local_rel_path": item.get("local_rel_path") or "",
+                            "password": item.get("password") or "",
+                        },
+                        timeout_s=25.0,
+                    )
+                    if (
+                        st_code == int(HTTPStatus.OK)
+                        and res_data.get("ok")
+                        and isinstance(res_data.get("subitems"), list)
+                    ):
+                        subitems = res_data["subitems"]
+                        db.update_item(item_id, {"archive_subitems": subitems})
+                        self._send_json(
+                            {"ok": True, "subitems": subitems, "cached": False}
+                        )
+                        return
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "subitems": item.get("archive_subitems") or [],
+                            "cached": False,
+                            "needs_agent": False,
+                            "agent_error": res_data.get("error", ""),
+                        }
+                    )
+                    return
+
+                self._send_json(
+                    {
+                        "ok": True,
+                        "subitems": item.get("archive_subitems") or [],
+                        "cached": False,
+                        "needs_agent": True,
+                    }
+                )
                 return
 
             m_item = _ITEM_ID_RE.match(path)
@@ -290,6 +580,8 @@ class GalVaultHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         try:
+            if not self._check_auth_gate(path):
+                return
             m_item = _ITEM_ID_RE.match(path)
             if not m_item:
                 self._send_json({"ok": False, "error": "Endpoint not found"}, HTTPStatus.NOT_FOUND)
@@ -310,6 +602,190 @@ class GalVaultHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         try:
+            if not self._check_auth_gate(path):
+                return
+
+            if path == "/api/auth/unlock":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                client_ip = self.client_address[0] if self.client_address else "unknown"
+                if _is_rate_limited(client_ip):
+                    self._send_json(
+                        {"ok": False, "error": "尝试次数过多，请 60 秒后再试"},
+                        status=HTTPStatus.TOO_MANY_REQUESTS,
+                    )
+                    return
+                pin = str(body.get("pin") or "")
+                if _is_pin_enabled() and not _verify_pin(pin):
+                    _record_auth_failure(client_ip)
+                    self._send_json(
+                        {"ok": False, "auth_required": True, "error": "访问口令错误"},
+                        status=HTTPStatus.UNAUTHORIZED,
+                    )
+                    return
+                _clear_auth_failures(client_ip)
+                tok = _create_session()
+                self._send_json(
+                    {"ok": True, "token": tok},
+                    extra_headers=[_session_cookie_header(tok)],
+                )
+                return
+
+            if path == "/api/auth/logout":
+                tok = _extract_session_token(self)
+                if tok:
+                    with _AUTH_LOCK:
+                        _SESSIONS.pop(tok, None)
+                self._send_json(
+                    {"ok": True},
+                    extra_headers=[_session_cookie_header("", max_age=0)],
+                )
+                return
+
+            if path == "/api/auth/set_pin":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                client_ip = self.client_address[0] if self.client_address else "unknown"
+                pin_enabled = _is_pin_enabled()
+                is_auth = _is_authenticated(self)
+                current_pin = str(body.get("current_pin") or "")
+                new_pin = str(body.get("new_pin") or "")
+
+                if pin_enabled and not is_auth:
+                    if _is_rate_limited(client_ip):
+                        self._send_json(
+                            {"ok": False, "error": "尝试次数过多，请 60 秒后再试"},
+                            status=HTTPStatus.TOO_MANY_REQUESTS,
+                        )
+                        return
+                    if not _verify_pin(current_pin):
+                        _record_auth_failure(client_ip)
+                        self._send_json(
+                            {"ok": False, "auth_required": True, "error": "当前口令错误"},
+                            status=HTTPStatus.UNAUTHORIZED,
+                        )
+                        return
+
+                if new_pin == "":
+                    db.set_meta("pin_salt", "")
+                    db.set_meta("pin_hash", "")
+                    db.set_meta("pin_disabled", "1")
+                    _clear_all_sessions()
+                    _clear_auth_failures(client_ip)
+                    self._send_json(
+                        {"ok": True, "pin_enabled": False, "token": ""},
+                        extra_headers=[_session_cookie_header("", max_age=0)],
+                    )
+                    return
+
+                if not (4 <= len(new_pin) <= 32):
+                    self._send_json(
+                        {"ok": False, "error": "口令长度需在 4 到 32 个字符之间"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+
+                salt_hex = secrets.token_hex(16)
+                hash_hex = _hash_pin(new_pin, salt_hex)
+                db.set_meta("pin_salt", salt_hex)
+                db.set_meta("pin_hash", hash_hex)
+                db.set_meta("pin_disabled", "0")
+                _clear_all_sessions()
+                _clear_auth_failures(client_ip)
+                tok = _create_session()
+                self._send_json(
+                    {"ok": True, "pin_enabled": True, "token": tok},
+                    extra_headers=[_session_cookie_header(tok)],
+                )
+                return
+
+            if path == "/api/admin/reload":
+                self._send_json({"ok": True, "reloading": True})
+
+                def _do_reload() -> None:
+                    try:
+                        scraper.stop_batch_scrape()
+                    except Exception:
+                        pass
+                    try:
+                        db.close_db()
+                    except Exception:
+                        pass
+                    os.execv(
+                        sys.executable,
+                        [sys.executable, "-u", os.path.abspath(__file__)],
+                    )
+
+                timer = threading.Timer(0.25, _do_reload)
+                timer.daemon = True
+                timer.start()
+                return
+
+            if path == "/api/archive/complete":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                updated = db.complete_archive_to_nas(body)
+                if not updated:
+                    self._send_json({"ok": False, "error": "Item not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "item": updated, "stats": db.get_stats()})
+                return
+
+            if path == "/api/playtime/record":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                updated = db.record_playtime(
+                    item_id=body.get("item_id"),
+                    local_rel_path=str(body.get("local_rel_path") or ""),
+                    romaji_key=str(body.get("romaji_key") or ""),
+                    added_minutes=body.get("added_minutes", 0),
+                    played_at=body.get("played_at"),
+                )
+                if not updated:
+                    self._send_json({"ok": False, "error": "Item not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "item": updated})
+                return
+
+            if path == "/api/saves/notify":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                res = db.notify_item_saves(
+                    item_id=body.get("item_id"),
+                    local_rel_path=str(body.get("local_rel_path") or ""),
+                    romaji_key=str(body.get("romaji_key") or ""),
+                )
+                if not res:
+                    self._send_json({"ok": False, "error": "Item not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json(res)
+                return
+
+            m_subitems = _ITEM_SUBITEMS_RE.match(path)
+            if m_subitems:
+                item_id = int(m_subitems.group(1))
+                body = self._read_json_body()
+                if body is None:
+                    return
+                subitems = body.get("subitems")
+                if not isinstance(subitems, list):
+                    self._send_json(
+                        {"ok": False, "error": "subitems must be a list"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                updated = db.update_item(item_id, {"archive_subitems": subitems})
+                if not updated:
+                    self._send_json({"ok": False, "error": "Item not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "item": updated})
+                return
+
             if path == "/api/scan":
                 res = scanner.scan_nas()
                 self._send_json(res)
@@ -436,6 +912,7 @@ def main() -> None:
         f"  GAL_ROOT     = {db.GAL_ROOT}\n"
         f"  APP_DATA_DIR = {db.APP_DATA_DIR}\n"
         f"  COVERS_DIR   = {db.COVERS_DIR}\n"
+        f"  SAVES_DIR    = {db.SAVES_DIR}\n"
         f"  STATIC_DIR   = {STATIC_DIR}",
         flush=True,
     )
