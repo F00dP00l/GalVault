@@ -890,6 +890,7 @@ def create_server(host: str = "0.0.0.0", port: Optional[int] = None) -> Threadin
 
     ThreadingHTTPServer.allow_reuse_address = True
     ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer.request_queue_size = 128
     return ThreadingHTTPServer((host, listen_port), GalVaultHandler)
 
 
